@@ -220,8 +220,8 @@ Create issues in Paperclip and assign them to your Hermes agent. On each heartbe
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `model` | string | `anthropic/claude-sonnet-4` | Model in `provider/model` format |
-| `provider` | string | *(auto-detected)* | API provider: `auto`, `ollama`, `openrouter`, `nous`, `openai-codex`, `zai`, `kimi-coding`, `minimax`, `minimax-cn` |
+| `model` | string | *(Hermes configured default)* | Model ID; Ollama uses the exact tag from `ollama list` |
+| `provider` | string | *(auto-detected)* | API provider, including `ollama` for local Ollama endpoints |
 | `timeoutSec` | number | `1800` | Execution timeout in seconds |
 | `graceSec` | number | `10` | Grace period before SIGKILL |
 

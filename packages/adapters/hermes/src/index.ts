@@ -84,7 +84,7 @@ tools, persistent memory, session persistence, skills, and MCP support.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| model | string | (Hermes configured default) | Optional explicit model in provider/model format. Leave blank to use Hermes's configured default model. |
+| model | string | (Hermes configured default) | Optional model ID or exact Ollama tag. Leave blank to use Hermes's configured default model. |
 | provider | string | (auto) | API provider: auto, ollama, openrouter, nous, openai-codex, zai, kimi-coding, minimax, minimax-cn. Use \`ollama\` with \`providers.ollama.base_url\` in the Hermes profile. |
 | timeoutSec | number | 1800 | Execution timeout in seconds |
 | graceSec | number | 10 | Grace period after SIGTERM before SIGKILL |
