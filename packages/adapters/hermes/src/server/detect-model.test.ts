@@ -48,6 +48,36 @@ test("parseModelFromConfig tracks api_key presence without exposing the raw secr
   expect(Object.hasOwn(parsed ?? {}, "apiKey")).toBe(false);
 });
 
+test("parseModelFromConfig reads the endpoint configured for the selected provider", () => {
+  const parsed = parseModelFromConfig([
+    "model:",
+    "  default: llama3.3",
+    "  provider: ollama",
+    "",
+    "providers:",
+    "  ollama:",
+    "    base_url: http://127.0.0.1:11434/v1",
+    "",
+  ].join("\n"));
+
+  expect(parsed).toMatchObject({
+    model: "llama3.3",
+    provider: "ollama",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    hasApiKey: false,
+  });
+});
+
+test("explicit Ollama provider is accepted for local Llama models", () => {
+  expect(resolveProvider({
+    explicitProvider: "ollama",
+    model: "llama3.3",
+  })).toEqual({
+    provider: "ollama",
+    resolvedFrom: "adapterConfig",
+  });
+});
+
 test("resolveProvider does not fall through to model inference when Hermes config provider is unsupported but matches the requested model", () => {
   expect(resolveProvider({
     explicitProvider: undefined,
@@ -182,6 +212,33 @@ test("testEnvironment does not warn about missing API keys when Hermes config pr
 
     expect(codes.includes("hermes_no_api_keys")).toBe(false);
     expect(result.status).toBe("pass");
+  });
+});
+
+test("testEnvironment accepts a provider-specific local Ollama endpoint without an API key", async () => {
+  await withHermesHomeConfig([
+    "model:",
+    "  default: llama3.3",
+    "  provider: ollama",
+    "",
+    "providers:",
+    "  ollama:",
+    "    base_url: http://127.0.0.1:11434/v1",
+  ], async () => {
+    const result = await testEnvironment({
+      companyId: "company-test",
+      adapterType: "hermes_local",
+      config: {
+        hermesCommand: "python3",
+        model: "llama3.3",
+        provider: "ollama",
+        env: { HERMES_HOME: `${process.env.HOME}/.hermes` },
+      },
+    });
+
+    expect(result.status).toBe("pass");
+    expect(result.checks.some((check) => check.code === "hermes_no_api_keys")).toBe(false);
+    expect(result.checks.some((check) => check.code === "hermes_local_endpoint_no_api_key")).toBe(true);
   });
 });
 
@@ -369,5 +426,25 @@ test("testEnvironment treats a non-HTTP URL scheme as remote, not loopback", asy
 
     expect(codes.includes("hermes_no_api_keys")).toBe(true);
     expect(codes).not.toContain("hermes_local_endpoint_no_api_key");
+  });
+});
+
+test("testEnvironment asks for an Ollama endpoint when the provider is selected without one", async () => {
+  await withHermesHomeConfig([
+    "model:",
+    "  default: llama3.3",
+    "  provider: ollama",
+  ], async () => {
+    const result = await testEnvironment({
+      companyId: "company-test",
+      adapterType: "hermes_local",
+      config: {
+        hermesCommand: "python3",
+        model: "llama3.3",
+        provider: "ollama",
+      },
+    });
+
+    expect(result.checks.some((check) => check.code === "hermes_ollama_endpoint_missing")).toBe(true);
   });
 });

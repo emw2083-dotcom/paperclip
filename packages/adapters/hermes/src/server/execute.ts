@@ -409,7 +409,9 @@ export async function execute(
 
   if (!explicitProvider) {
     try {
-      detectedConfig = await detectModel();
+      const userEnv = config.env as Record<string, unknown> | undefined;
+      const hermesHome = cfgString(userEnv?.HERMES_HOME);
+      detectedConfig = await detectModel(undefined, hermesHome);
     } catch {
       // Non-fatal — detection failure shouldn't block execution
     }

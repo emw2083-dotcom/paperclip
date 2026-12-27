@@ -33,8 +33,12 @@ export interface DetectedModel {
  */
 export async function detectModel(
   configPath?: string,
+  hermesHome?: string,
 ): Promise<DetectedModel | null> {
-  const filePath = configPath ?? join(homedir(), ".hermes", "config.yaml");
+  const configuredHome = hermesHome?.trim() || process.env.HERMES_HOME?.trim();
+  const filePath =
+    configPath ??
+    join(configuredHome ? configuredHome : join(homedir(), ".hermes"), "config.yaml");
 
   let content: string;
   try {
@@ -59,10 +63,45 @@ export function parseModelFromConfig(content: string): DetectedModel | null {
   let apiMode = "";
   let inModelSection = false;
   let modelSectionIndent = 0;
+  let inProvidersSection = false;
+  let providerSectionIndent = 0;
+  let currentProvider = "";
+  const providerBaseUrls = new Map<string, string>();
 
   for (const line of lines) {
     const trimmed = line.trimEnd();
     const indent = line.length - line.trimStart().length;
+
+    if (/^providers:\s*$/.test(trimmed) && indent === 0) {
+      inProvidersSection = true;
+      providerSectionIndent = indent;
+      currentProvider = "";
+    } else if (
+      inProvidersSection &&
+      indent <= providerSectionIndent &&
+      trimmed &&
+      !trimmed.startsWith("#")
+    ) {
+      inProvidersSection = false;
+      currentProvider = "";
+    }
+
+    if (inProvidersSection) {
+      const providerMatch = trimmed.match(/^\s{2}([A-Za-z0-9_-]+):\s*$/);
+      if (providerMatch && indent === providerSectionIndent + 2) {
+        currentProvider = providerMatch[1];
+      } else if (currentProvider && indent > providerSectionIndent + 2) {
+        const baseUrlMatch = trimmed.match(/^\s*base_url\s*:\s*(.+)$/);
+        if (baseUrlMatch) {
+          const value = baseUrlMatch[1]
+            .trim()
+            .replace(/#.*$/, "")
+            .trim()
+            .replace(/^['"]|['"]$/g, "");
+          if (value) providerBaseUrls.set(currentProvider, value);
+        }
+      }
+    }
 
     // Track model: section (indent 0)
     if (/^model:\s*$/.test(trimmed) && indent === 0) {
@@ -91,6 +130,7 @@ export function parseModelFromConfig(content: string): DetectedModel | null {
   }
 
   if (!model) return null;
+  if (!baseUrl && provider) baseUrl = providerBaseUrls.get(provider) ?? "";
 
   return { model, provider, baseUrl, hasApiKey, apiMode, source: "config" };
 }

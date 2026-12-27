@@ -41,6 +41,10 @@ test("root package export exposes Paperclip external adapter entrypoint", () => 
   });
   expect(typeof adapter.detectModel).toBe("function");
   expect(typeof adapter.getConfigSchema).toBe("function");
+  const providerField = adapter.getConfigSchema?.().fields.find((field) => field.key === "provider");
+  expect(providerField).toMatchObject({
+    options: expect.arrayContaining([{ value: "ollama", label: "Ollama" }]),
+  });
 });
 
 test("root package export keeps explicit local and gateway adapter factories", () => {
@@ -65,7 +69,7 @@ test("gateway subpath export exposes the Hermes Gateway adapter entrypoint", () 
   expect(typeof adapter.getConfigSchema).toBe("function");
 });
 
-test("Hermes adapter exposes bundled Paperclip task bridge skill", async () => {
+test("Hermes adapter exposes bundled Paperclip and specialist skills", async () => {
   const adapter = createServerAdapter();
   const snapshot = await adapter.listSkills?.({
     adapterType: "hermes_local",
@@ -75,6 +79,9 @@ test("Hermes adapter exposes bundled Paperclip task bridge skill", async () => {
   });
 
   expect(snapshot?.entries.some((entry) => entry.runtimeName === "paperclip-task-bridge")).toBe(true);
+  expect(snapshot?.entries.some((entry) => entry.runtimeName === "memory-recall")).toBe(true);
+  expect(snapshot?.entries.some((entry) => entry.runtimeName === "web-research")).toBe(true);
+  expect(snapshot?.entries.some((entry) => entry.runtimeName === "authorized-reverse-engineering")).toBe(true);
 });
 
 test("Hermes reports a missing assignment with its pinned version and reason", async () => {

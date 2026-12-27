@@ -20,13 +20,54 @@ adapter while developing the Hermes package. If the external override is paused
 or removed, Paperclip restores the built-in `hermes_local` / `hermes_gateway`
 adapter.
 
+## Local Ollama And Llama
+
+For a local model, use the `hermes_local` adapter and configure Hermes to
+connect to Ollama. Install Ollama on a host reachable by the Paperclip server,
+then pull a Llama tag that supports Hermes tool calling:
+
+```sh
+ollama pull <tool-capable-llama-tag>
+```
+
+Configure the Hermes profile in the `HERMES_HOME` used by this Paperclip agent:
+
+```yaml
+model:
+  default: <exact-tag-from-ollama-list>
+  provider: ollama
+
+providers:
+  ollama:
+    base_url: http://127.0.0.1:11434/v1
+```
+
+In the Paperclip agent configuration, set `model` to the exact Ollama tag and
+keep `persistSession` enabled. Hermes resolves Ollama from the matching profile;
+if you explicitly set `adapterConfig.provider`, use `ollama`. Give each Hermes
+agent a dedicated `HERMES_HOME`; Hermes stores curated persistent memory and
+searchable conversation sessions under that home. Use the `memory-recall`
+skill to save durable facts and search older sessions. Memory is bounded, so
+use session search rather than copying complete conversations into it.
+
+Enable the `web-research` and `authorized-reverse-engineering` skills for
+research and analysis. For those tasks, enable the relevant Hermes toolsets
+such as `terminal,file,web,browser,code_execution`. Hermes has many native
+skills and tools, but model quality and tool-calling reliability vary by
+Llama tag and quantization; verify tool calls on the chosen model before
+assigning autonomous work.
+
+Ollama does not require an API key. A Paperclip server in Docker or on a
+different machine cannot use its own `127.0.0.1` to reach Ollama on your
+workstation; configure a reachable private address or service name instead.
+
 ## Required Credentials
 
 Keep these credentials distinct:
 
-- Hermes inference provider key: set at least one provider key for Hermes, such
-  as `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `MISTRAL_API_KEY`.
+- Hermes inference provider: configure a hosted-provider key such as
+  `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`, or configure
+  a local provider such as Ollama (no API key required).
 - Hermes gateway key: set `API_SERVER_KEY` before starting Hermes. Paperclip
   stores the same value as `agentDefaultsPayload.apiKey` so it can call Hermes.
 - Paperclip agent key: created after the board approves the join request and

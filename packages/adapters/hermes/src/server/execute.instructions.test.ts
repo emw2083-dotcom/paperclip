@@ -118,6 +118,33 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     }
   });
 
+  it("uses the configured Hermes home to route an Ollama model", async () => {
+    const hermesHome = path.join(dir, "hermes-home");
+    await fs.mkdir(hermesHome, { recursive: true });
+    await fs.writeFile(path.join(hermesHome, "config.yaml"), [
+      "model:",
+      "  default: llama3.3",
+      "  provider: ollama",
+      "",
+      "providers:",
+      "  ollama:",
+      "    base_url: http://127.0.0.1:11434/v1",
+      "",
+    ].join("\n"));
+
+    const ctx = context();
+    ctx.config = {
+      ...ctx.config,
+      model: "llama3.3",
+      provider: undefined,
+      env: { CAPTURE_PATH: capturePath, HERMES_HOME: hermesHome },
+    };
+    await execute(ctx);
+
+    expect((await invocations())[0]?.args).toContain("--provider");
+    expect((await invocations())[0]?.args).toContain("ollama");
+  });
+
   it("reapplies current instructions after edits and a session reset", async () => {
     const ctx = context();
     await execute(ctx);
