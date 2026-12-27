@@ -20,13 +20,54 @@ adapter while developing the Hermes package. If the external override is paused
 or removed, Paperclip restores the built-in `hermes_local` / `hermes_gateway`
 adapter.
 
+## Local Ollama And Llama
+
+For a local model, use the `hermes_local` adapter and configure Hermes to
+connect to Ollama. Install Ollama on a host reachable by the Paperclip server,
+then pull a Llama tag that supports Hermes tool calling:
+
+```sh
+ollama pull <tool-capable-llama-tag>
+```
+
+Configure the Hermes profile in the `HERMES_HOME` used by this Paperclip agent:
+
+```yaml
+model:
+  default: <exact-tag-from-ollama-list>
+  provider: ollama
+
+providers:
+  ollama:
+    base_url: http://127.0.0.1:11434/v1
+```
+
+In the Paperclip agent configuration, set `model` to the exact Ollama tag and
+keep `persistSession` enabled. Hermes resolves Ollama from the matching profile;
+if you explicitly set `adapterConfig.provider`, use `ollama`. Give each Hermes
+agent a dedicated `HERMES_HOME`; Hermes stores curated persistent memory and
+searchable conversation sessions under that home. Use the `memory-recall`
+skill to save durable facts and search older sessions. Memory is bounded, so
+use session search rather than copying complete conversations into it.
+
+Enable the `web-research` and `authorized-reverse-engineering` skills for
+research and analysis. For those tasks, enable the relevant Hermes toolsets
+such as `terminal,file,web,browser,code_execution`. Hermes has many native
+skills and tools, but model quality and tool-calling reliability vary by
+Llama tag and quantization; verify tool calls on the chosen model before
+assigning autonomous work.
+
+Ollama does not require an API key. A Paperclip server in Docker or on a
+different machine cannot use its own `127.0.0.1` to reach Ollama on your
+workstation; configure a reachable private address or service name instead.
+
 ## Required Credentials
 
 Keep these credentials distinct:
 
-- Hermes inference provider key: set at least one provider key for Hermes, such
-  as `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `MISTRAL_API_KEY`.
+- Hermes inference provider: configure a hosted-provider key such as
+  `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`, or configure
+  a local provider such as Ollama (no API key required).
 - Hermes gateway key: set `API_SERVER_KEY` before starting Hermes. Paperclip
   stores the same value as `agentDefaultsPayload.apiKey` so it can call Hermes.
 - Paperclip agent key: created after the board approves the join request and
@@ -67,6 +108,30 @@ the join flow; use HTTPS for real remote gateways. For private local
 development only, the join payload can set
 `dangerouslyAllowInsecureRemoteHttp: true`, and the smoke scripts expose the
 same escape hatch as `HERMES_GATEWAY_ALLOW_INSECURE_HTTP=1`.
+
+## Multiple Hermes Profiles
+
+Run one gateway for all profiles. Do not start one gateway per profile.
+
+Enable `gateway.multiplex_profiles` in the Hermes gateway config. The default
+profile then owns the shared API listener. The gateway serves each other
+profile under a `/p/<profile>/` URL prefix. For example:
+`GET /p/<profile>/v1/models` and `POST /p/<profile>/v1/runs`.
+
+Create one Paperclip agent for each Hermes profile. Set `apiBaseUrl` to
+`http://<hermes-host>:8642/p/<profile>`. The adapter keeps the path of the base
+URL. It appends `/v1/runs...` to that path. The profile prefix therefore stays
+in every request.
+
+Use the `API_SERVER_KEY` of that gateway in each agent. The shared listener
+validates every request against the key that it started with.
+
+A dashboard URL on port `9119` rewrites only the root and `/chat` paths to
+`/api`; a `/p/<profile>` prefix passes through unchanged. When a request
+needs the profile prefix, use the API-server port (`8642` by default).
+
+A request with a prefix that names an unknown profile returns `404`. A request
+without a prefix runs as the default profile.
 
 ## Invite From Paperclip
 

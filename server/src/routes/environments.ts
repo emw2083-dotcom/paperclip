@@ -1,4 +1,6 @@
+import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
+import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
 import type { Db } from "@paperclipai/db";
 import {
   AGENT_ADAPTER_TYPES,
@@ -59,7 +61,10 @@ import {
   assertAgentsReadyForEnvironmentChange,
 } from "../services/plugin-environment-driver.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
-import { assertBoardOrgAccess, getActorInfo } from "./authz.js";
+import { listPluginLoginTargets } from "../services/login-environment.js";
+import { assertBoard, assertBoardOrgAccess, assertCompanyAccess, boardAccessRequired, getActorInfo } from "./authz.js";
+import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
+import { z } from "zod";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "../services/environment-custom-image-runtime.js";
@@ -388,8 +393,9 @@ export function environmentRoutes(
   }
 
   function assertCanAccessInstanceEnvironments(req: Request) {
+    if (req.actor.type === "agent") throw boardAccessRequired(req);
     if (req.actor.type !== "board") {
-      throw forbidden("Instance environment management is restricted to board operators");
+      throw forbidden("Instance environment management is restricted to users");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     throw forbidden("Instance admin access required");
@@ -399,10 +405,8 @@ export function environmentRoutes(
     assertBoardOrgAccess(req);
   }
 
-  function assertCustomImageCompanyAccess(req: Request, companyId: string) {
-    if (req.actor.type !== "board") {
-      throw forbidden("Board access required");
-    }
+  function assertEnvironmentCompanyAccess(req: Request, companyId: string) {
+    assertBoard(req);
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     const allowedCompanies = req.actor.companyIds ?? [];
     if (!allowedCompanies.includes(companyId)) {
@@ -429,10 +433,28 @@ export function environmentRoutes(
   }
 
   function presentEnvironmentForRead<T extends {
+    driver: string;
     config: Record<string, unknown> | null;
     envVars?: Record<string, unknown> | null;
     metadata: Record<string, unknown> | null;
   }>(req: Request, environment: T): T {
+    if (environment.driver === "plugin") {
+      const { pluginKey, driverKey } = environment.config ?? {};
+      if (typeof pluginKey === "string" && typeof driverKey === "string") {
+        environment = { ...environment, pluginDriver: { pluginKey, driverKey } };
+      }
+    }
+    if (
+      environment.config &&
+      Object.prototype.hasOwnProperty.call(
+        environment.config,
+        "foundryConnectionBoundByUserId",
+      )
+    ) {
+      const { foundryConnectionBoundByUserId: _boundBy, ...cleanConfig } =
+        environment.config;
+      environment = { ...environment, config: cleanConfig };
+    }
     if (environment.metadata) {
       const { [SANDBOX_PLATFORM_PROBE_METADATA_KEY]: _probe, ...metadata } = environment.metadata;
       environment = { ...environment, metadata };
@@ -462,6 +484,15 @@ export function environmentRoutes(
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
     assertCanAccessInstanceEnvironments(req);
+    assertEnvironmentCompanyAccess(req, companyId);
+    if (
+      req.actor.type === "board" &&
+      req.actor.source !== "local_implicit" &&
+      Array.isArray(req.actor.companyIds) &&
+      !req.actor.companyIds.includes(companyId)
+    ) {
+      throw forbidden("User does not have access to this company");
+    }
     return companyId;
   }
 
@@ -515,7 +546,7 @@ export function environmentRoutes(
         ? req.query.companyId.trim()
         : null;
     if (queryCompanyId) {
-      assertCustomImageCompanyAccess(req, queryCompanyId);
+      assertEnvironmentCompanyAccess(req, queryCompanyId);
       return queryCompanyId;
     }
     if (req.actor.type === "board" && req.actor.companyIds?.length === 1) {
@@ -524,7 +555,7 @@ export function environmentRoutes(
     const companyIds = await instanceSettings.listCompanyIds();
     if (companyIds.length === 1 && companyIds[0]) {
       const companyId = companyIds[0];
-      assertCustomImageCompanyAccess(req, companyId);
+      assertEnvironmentCompanyAccess(req, companyId);
       return companyId;
     }
     throw unprocessable("companyId query parameter is required for environment customImage setup.");
@@ -536,7 +567,7 @@ export function environmentRoutes(
   ): Promise<string> {
     const metadataCompanyId = readCustomImageSetupSessionCompanyId(session);
     if (metadataCompanyId) {
-      assertCustomImageCompanyAccess(req, metadataCompanyId);
+      assertEnvironmentCompanyAccess(req, metadataCompanyId);
       return metadataCompanyId;
     }
     return await resolveCustomImageCompanyId(req);
@@ -634,6 +665,9 @@ export function environmentRoutes(
       return "Cannot delete this environment while a sandbox cleanup is pending. Wait for the cleanup sweep to destroy the orphan sandbox, then retry.";
     }
     if (impact.reusableSandboxLeaseCount > 0) {
+      if (impact.reusableSandboxLeaseHolders.some(holder => holder.leasePolicy === "retain_on_failure")) {
+        return "Cannot delete this environment while it keeps a failed run's workspace copy (a stopped sandbox kept for file recovery). Deleting the environment with consent destroys that sandbox and the files only it holds.";
+      }
       return "Cannot delete this environment while it has a reusable sandbox lease. Remove the associated execution workspace or issue so Paperclip can destroy the sandbox, then retry.";
     }
     return null;
@@ -740,16 +774,121 @@ export function environmentRoutes(
     return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
   }
 
+  function environmentActorFromReq(req: Request) {
+    if (req.actor.type === "agent") {
+      return {
+        agentId: req.actor.agentId ?? null,
+        responsibleUserId: req.actor.onBehalfOfUserId ?? req.actor.authorizingUserId ?? null,
+      };
+    }
+    return {
+      userId: req.actor.userId ?? null,
+    };
+  }
+
+  const addEnvironmentAccessMemberSchema = z.object({
+    subjectType: z.enum(["user", "agent", "team"]),
+    subjectId: z.string().min(1),
+  });
+
   router.get("/companies/:companyId/environments", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const rows = await svc.list({
-      status: req.query.status as string | undefined,
-      driver: req.query.driver as string | undefined,
-    });
-    const visible = (await isManagedSandboxOnlyInstance())
-      ? rows.filter((row) => row.driver !== "local")
-      : rows;
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const [rows, managedSandboxOnly] = await Promise.all([
+      svc.list({ status: req.query.status as string | undefined, driver: req.query.driver as string | undefined }),
+      isManagedSandboxOnlyInstance(),
+    ]);
+    const baseVisible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
+    let visible = baseVisible;
+    if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+      await authorizeAndAuditTeamBreakGlass(db, {
+        companyId,
+        teamId: null,
+        actor: req.actor,
+        resourceType: "environment",
+        resourceId: companyId,
+      });
+    } else {
+      visible = await svc.filterAccessibleEnvironments(companyId, baseVisible, environmentActorFromReq(req));
+    }
     res.json(visible.map((row) => presentEnvironmentForRead(req, row)));
+  });
+
+  router.get("/companies/:companyId/environments/:id/access-members", async (req, res) => {
+    assertCanReadInstanceEnvironments(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const environmentId = req.params.id as string;
+    const environment = await svc.getById(environmentId);
+    if (!environment) {
+      res.status(404).json({ error: "Environment not found" });
+      return;
+    }
+    res.json(await svc.listAccessMembers(companyId, environmentId));
+  });
+
+  router.post(
+    "/companies/:companyId/environments/:id/access-members",
+    validate(addEnvironmentAccessMemberSchema),
+    async (req, res) => {
+      assertBoard(req);
+      assertCanAccessInstanceEnvironments(req);
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const environmentId = req.params.id as string;
+      const member = await svc.addAccessMember(companyId, environmentId, {
+        subjectType: req.body.subjectType,
+        subjectId: req.body.subjectId,
+        createdByUserId: req.actor.userId ?? null,
+      });
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        action: "environment.access_member_added",
+        entityType: "environment",
+        entityId: environmentId,
+        details: {
+          memberId: member.id,
+          subjectType: member.subjectType,
+          subjectId: member.subjectId,
+        },
+      });
+      res.status(201).json(member);
+    },
+  );
+
+  router.delete("/companies/:companyId/environments/:id/access-members/:memberId", async (req, res) => {
+    assertBoard(req);
+    assertCanAccessInstanceEnvironments(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const environmentId = req.params.id as string;
+    const memberId = req.params.memberId as string;
+    const deleted = await svc.removeAccessMember(companyId, environmentId, memberId);
+    if (!deleted) {
+      res.status(404).json({ error: "Environment access member not found" });
+      return;
+    }
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "environment.access_member_removed",
+      entityType: "environment",
+      entityId: environmentId,
+      details: {
+        memberId: deleted.id,
+        subjectType: deleted.subjectType,
+        subjectId: deleted.subjectId,
+      },
+    });
+    res.json(deleted);
   });
 
   router.get("/environments/:id/delete-blast-radius", async (req, res) => {
@@ -764,12 +903,10 @@ export function environmentRoutes(
 
   router.get("/companies/:companyId/environments/capabilities", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const pluginDrivers = await listReadyPluginEnvironmentDrivers({
-      db,
-      workerManager: options.pluginWorkerManager,
-      recoverMissingWorker: options.recoverMissingPluginWorker,
-    });
-    res.json(getEnvironmentCapabilities(
+    const readyDrivers = await listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, recoverMissingWorker: options.recoverMissingPluginWorker, kind: "all" });
+    const pluginDrivers = readyDrivers.filter((driver) => driver.kind !== "environment_driver");
+    const loginDrivers = readyDrivers.filter((driver) => driver.kind === "environment_driver");
+    const capabilities = getEnvironmentCapabilities(
       AGENT_ADAPTER_TYPES,
       {
         sandboxProviders: Object.fromEntries(pluginDrivers.map((driver) => [
@@ -808,7 +945,20 @@ export function environmentRoutes(
           },
         ])),
       },
-    ));
+    );
+    let pluginLoginTargets;
+    if (loginDrivers.some(driver => driver.loginDriverPreference)) {
+      const companyId = req.params.companyId as string;
+      assertEnvironmentCompanyAccess(req, companyId);
+      pluginLoginTargets = await listPluginLoginTargets(db, companyId, loginDrivers);
+    }
+    res.json({ ...capabilities, ...(pluginLoginTargets && { pluginLoginTargets }), loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
+      `${driver.pluginKey}:${driver.driverKey}`, {
+        supportsLoginPty: driver.supportsLoginPty === true,
+        loginAdapters: driver.loginAdapters,
+        ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+      },
+    ])) });
   });
 
   router.get("/environments/:environmentId/custom-image-template", async (req, res) => {
@@ -1072,6 +1222,7 @@ export function environmentRoutes(
       ),
       config: await normalizeEnvironmentConfigForPersistence({
         db,
+        operation: "create",
         companyId,
         environmentName: req.body.name,
         driver: req.body.driver,
@@ -1079,18 +1230,24 @@ export function environmentRoutes(
         config: req.body.config,
         actor: {
           agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId:
+            actor.actorType === "user"
+              ? actor.actorId
+              : req.actor.type === "agent"
+                ? (req.actor.onBehalfOfUserId ?? null)
+                : null,
         },
         pluginWorkerManager: options.pluginWorkerManager,
       }),
     };
+    await assertEnvironmentVariablesNotProtected(db, { name: input.name, driver: input.driver, config: input.config }, input.envVars);
     // Create the row and its binding rows atomically so an invalid secret
     // ref cannot leave an environment persisted without its bindings.
     const environment = await db.transaction(async (tx) => {
       const created = await svc.create(input, undefined, { db: tx });
       await secrets.replaceSecretRefsForInstanceTarget(
         { targetType: "environment", targetId: created.id },
-        await collectEnvironmentSecretRefs({ db, environment: created }),
+        await collectEnvironmentSecretRefs({ db: tx as unknown as Db, environment: created }),
         { db: tx },
       );
       await secrets.syncEnvBindingsForTarget(
@@ -1121,6 +1278,31 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    const queryCompanyId = typeof req.query.companyId === "string" && req.query.companyId.trim()
+      ? req.query.companyId.trim()
+      : req.actor.type === "agent"
+        ? req.actor.companyId ?? null
+        : req.actor.companyIds?.[0] ?? null;
+    if (queryCompanyId) {
+      assertCompanyAccess(req, queryCompanyId);
+      const allowed = await svc.canActorAccessEnvironment(queryCompanyId, environment.id, environmentActorFromReq(req));
+      if (!allowed) {
+        if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+          const members = await svc.listAccessMembers(queryCompanyId, environment.id);
+          const teamMember = members.find((m) => m.subjectType === "team");
+          await authorizeAndAuditTeamBreakGlass(db, {
+            companyId: queryCompanyId,
+            teamId: teamMember?.subjectId ?? null,
+            actor: req.actor,
+            resourceType: "environment",
+            resourceId: environment.id,
+          });
+        } else {
+          res.status(404).json({ error: "Environment not found" });
+          return;
+        }
+      }
+    }
     res.json(presentEnvironmentForRead(req, environment));
   });
 
@@ -1147,10 +1329,25 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    const requestedCompanyId =
+      typeof req.query.companyId === "string" && req.query.companyId.trim().length > 0
+        ? req.query.companyId.trim()
+        : undefined;
+    if (requestedCompanyId) {
+      assertEnvironmentCompanyAccess(req, requestedCompanyId);
+    }
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
+      ...(requestedCompanyId ? { companyId: requestedCompanyId } : {}),
     });
-    res.json(leases);
+    const visibleLeases = canReadFullInstanceEnvironment(req)
+      ? leases
+      : leases.filter(
+          (lease) =>
+            typeof lease.companyId === "string" &&
+            (req.actor.companyIds ?? []).includes(lease.companyId),
+        );
+    res.json(visibleLeases.map((lease) => withoutLeaseErrorForSupportSession(req.actor, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
@@ -1160,7 +1357,16 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(lease);
+    if (!canReadFullInstanceEnvironment(req)) {
+      if (
+        typeof lease.companyId !== "string" ||
+        !(req.actor.companyIds ?? []).includes(lease.companyId)
+      ) {
+        res.status(404).json({ error: "Environment lease not found" });
+        return;
+      }
+    }
+    res.json(withoutLeaseErrorForSupportSession(req.actor, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {
@@ -1206,13 +1412,16 @@ export function environmentRoutes(
       req.body.config !== undefined || req.body.driver !== undefined || req.body.envVars !== undefined
         ? await resolveEnvironmentSecretContextCompanyId(req, existing.id, { required: true })
         : null;
+    const existingConfigObj = parseObject(existing.config);
+    const patchBodyConfig = parseObject(req.body.config);
+    delete patchBodyConfig.foundryConnectionBoundByUserId;
     const configSource =
       req.body.config !== undefined
         ? req.body.driver !== undefined && req.body.driver !== existing.driver
-          ? req.body.config
+          ? patchBodyConfig
           : {
-              ...parseObject(existing.config),
-              ...parseObject(req.body.config),
+              ...existingConfigObj,
+              ...patchBodyConfig,
             }
         : req.body.driver !== undefined && req.body.driver !== existing.driver
           ? {}
@@ -1237,9 +1446,15 @@ export function environmentRoutes(
               driver: nextDriver,
               secretProvider: getConfiguredSecretProvider(),
               config: configSource,
+              previousPersistedConfig: existingConfigObj,
               actor: {
                 agentId: actor.agentId,
-                userId: actor.actorType === "user" ? actor.actorId : null,
+                userId:
+                  actor.actorType === "user"
+                    ? actor.actorId
+                    : req.actor.type === "agent"
+                      ? (req.actor.onBehalfOfUserId ?? null)
+                      : null,
               },
               pluginWorkerManager: options.pluginWorkerManager,
             }),
@@ -1249,6 +1464,10 @@ export function environmentRoutes(
     // Persist the config change and its binding rows atomically: a binding
     // ref that fails validation (e.g. a deleted secret) must roll the whole
     // save back instead of leaving the config re-pointed with stale bindings.
+    if (patch.envVars !== undefined || patch.config !== undefined || patch.driver !== undefined) {
+      await assertEnvironmentVariablesNotProtected(db, { id: existing.id, name: nextName, driver: nextDriver,
+        config: patch.config ?? existing.config }, patch.envVars ?? existing.envVars);
+    }
     if (patch.config !== undefined || patch.driver !== undefined) {
       const instanceDefault = (await instanceSettingsService(db).get()).defaultEnvironmentId;
       await assertAgentsReadyForEnvironmentChange(db, existing, { driver: nextDriver, config: patch.config ?? existing.config },
@@ -1260,7 +1479,7 @@ export function environmentRoutes(
       if (patch.config !== undefined || patch.driver !== undefined) {
         await secrets.replaceSecretRefsForInstanceTarget(
           { targetType: "environment", targetId: updated.id },
-          await collectEnvironmentSecretRefs({ db, environment: updated }),
+          await collectEnvironmentSecretRefs({ db: tx as unknown as Db, environment: updated }),
           { db: tx },
         );
       }
@@ -1340,6 +1559,18 @@ export function environmentRoutes(
     // own sandbox, already queued for teardown. Run one attempt now instead of
     // waiting out the retry cooldown. An attempt in flight elsewhere is not taken
     // over, and a failed attempt keeps the lease, so the re-check still rejects.
+    // Consent covers the environment's restore-source sandboxes too: release
+    // their restore protection first, so neither the pending-cleanup retry nor
+    // the teardown below refuses them (including ones an earlier attempt left
+    // claimed for cleanup).
+    if (
+      req.query.destroyReusableSandboxLeases === "true"
+      && impact.deleteBlockedReasons.every((reason) =>
+        reason === "pending_sandbox_cleanup" || reason === "reusable_sandbox_lease")
+    ) {
+      await environmentRuntime.releaseRestoreSourcesForEnvironmentDelete({ environmentId: existing.id,
+        consentedBy: actor.actorId });
+    }
     if (
       req.query.destroyReusableSandboxLeases === "true"
       && impact.pendingCleanupLeaseCount > 0
@@ -1362,12 +1593,15 @@ export function environmentRoutes(
       const warmSessions = await closeWarmNativeSessionsForEnvironment({
         environmentId: existing.id,
         reason: "environment deleted",
+        forceStopUnsettled: true,
+        db,
       });
       if (warmSessions.busy > 0 || warmSessions.failed > 0) {
         throw conflict(
           warmSessions.busy > 0
             ? "Cannot delete this environment while a native runner session is active. Wait for its run to finish, then retry."
-            : "Cannot delete this environment because its warm native runner did not shut down cleanly. Retry after the runner exits.",
+            : `Cannot delete this environment because its warm native runner could not be stopped (${warmSessions.failures
+              .map((failure) => `run ${failure.runId}: ${failure.reason}`).join("; ")}). Retry after the runner exits.`,
           { nativeRunnerSessions: warmSessions },
         );
       }
@@ -1375,6 +1609,7 @@ export function environmentRoutes(
         await environmentRuntime.destroyReusableSandboxLeasesForEnvironment({
           environmentId: existing.id,
           failureReason: "environment_deleted",
+          consentedBy: actor.actorId,
         });
       destroyedReusableSandboxLeaseCount = destroyResult.destroyed;
       impact = await svc.getDeleteBlastRadius(existing.id);
@@ -1452,6 +1687,9 @@ export function environmentRoutes(
     }
     const actor = getActorInfo(req);
     const companyIdForSecrets = await resolveEnvironmentSecretContextCompanyId(req, environment.id, { required: false });
+    if (companyIdForSecrets) {
+      await assertCanReadSecretsForDraftProbe(req, companyIdForSecrets);
+    }
     const companyIdForProbe = companyIdForSecrets
       ?? (environment.driver === "sandbox" ? await resolveCustomImageCompanyId(req) : null);
     if (!companyIdForSecrets) {
@@ -1487,7 +1725,7 @@ export function environmentRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCanAccessInstanceEnvironments(req);
-      if (req.body.driver === "sandbox") {
+      if (req.body.driver === "sandbox" || req.body.driver === "ssh") {
         await assertCanReadSecretsForDraftProbe(req, companyId);
       }
       const actor = getActorInfo(req);

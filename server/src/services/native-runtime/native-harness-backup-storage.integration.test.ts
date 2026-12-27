@@ -1,16 +1,17 @@
 import fs from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
-import { agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
+import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
   nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup,
-  verifyDurableNativeHarnessBackup, deleteRetiredNativeHarnessBackup } from "./native-harness-backup-storage.js";
+  verifyDurableNativeHarnessBackup, deleteRetiredNativeHarnessBackup, NATIVE_HARNESS_DOWNLOAD_STALLED,
+  NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED } from "./native-harness-backup-storage.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { buildNativeHarnessBackupManifest } from "./native-session-executor.js";
 import { createNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp, verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
@@ -19,14 +20,17 @@ import { nativeHarnessBackupExpirationService } from "./native-harness-backup-ex
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { DurablePrpControlPlane, captureLegacyDurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
-import { restoreNativeProviderArtifacts } from "./native-provider-artifacts.js";
+import { NativeProviderArtifactTransferTimeoutError, nativeProviderArtifactTransferBounds, restoreNativeProviderArtifacts,
+  readyNativeProviderArtifactCandidates, retainNativeProviderArtifacts, retainReadyNativeProviderArtifacts } from "./native-provider-artifacts.js";
 import * as backupArchive from "./native-harness-backup-archive.js";
+import { readNativeHarnessRestoreError } from "./native-harness-restore-diagnostics.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 
 vi.mock("node:fs/promises", async importOriginal => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
   const files = { ...original };
-  return { ...original, default: files, cp: (...args: Parameters<typeof original.cp>) => files.cp(...args) };
+  return { ...original, default: files, cp: (...args: Parameters<typeof original.cp>) => files.cp(...args),
+    lstat: (...args: Parameters<typeof original.lstat>) => files.lstat(...args) };
 });
 
 describeEmbeddedPostgres("durable native provider backups", () => {
@@ -41,9 +45,9 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     for (const home of ownedHomes.splice(0)) await removeNativeHarnessBackup(home);
     vi.unstubAllEnvs();
   });
-  async function fixture(provider = "codex") {
+  async function fixture(provider = "codex", db?: Parameters<typeof environment.seedRun>[1]) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "51".repeat(32));
-    const f = await environment.seedRun(randomUUID());
+    const f = await environment.seedRun(randomUUID(), db);
     const { companyId, runtimeRoot, successor } = environment.current;
     await f.db.update(nativeRunFinalizations).set({ controllerBootId: successor.bootId, controllerGeneration: 1,
       leaseOwner: "backup-writer", leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, f.runId));
@@ -172,8 +176,8 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect((await stat(join(replacement, "current", provider, "sessions"))).mode & 0o777).toBe(0o500);
     expect(await verifyDurableNativeHarnessBackup(f)).toBe(true);
   });
-  async function artifactFixture(artifactVersion = randomUUID()) {
-    const f = await fixture("opencode");
+  async function artifactFixture(artifactVersion = randomUUID(), db?: Parameters<typeof environment.seedRun>[1]) {
+    const f = await fixture("opencode", db);
     const sourceRoot = join(f.home, "qualified-provider-pack");
     await mkdir(sourceRoot);
     const original = { nodeCommand: "qualified Node executable", opencodeExecutable: "qualified OpenCode executable",
@@ -214,6 +218,225 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     }
     const restored = JSON.parse(await readFile(join(replacement, "current/manifest.json"), "utf8"));
     expect(restored.providerArtifacts).toMatchObject({ launchRoot, providerPackDigest: manifest.digest });
+  });
+  it("restores one provider artifact across five cold harness destinations", async () => {
+    const version = randomUUID();
+    const f = await artifactFixture(version);
+    const inputs = [f];
+    for (let index = 1; index < 5; index++) inputs.push(await artifactFixture(version, f.db));
+    for (const input of inputs) await persistNativeHarnessBackup({ ...input, storage: f.storage });
+    const roots = Array.from({ length: 5 }, () => {
+      const home = join(environment.current.runtimeRoot, randomUUID());
+      ownedHomes.push(home);
+      return home;
+    });
+    const allColdTargetsChecked = deferred();
+    let coldTargets = 0;
+    const lstat = fs.lstat.bind(fs);
+    const probes = vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+      try {
+        return await lstat(...args);
+      } catch (error) {
+        const path = String(args[0]);
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && basename(path) === "provider-artifacts"
+          && basename(dirname(path)).startsWith(".durable-") && ++coldTargets === inputs.length) {
+          allColdTargetsChecked.resolve();
+        }
+        throw error;
+      }
+    });
+    const getObject = f.storage.getObject.bind(f.storage);
+    const reads = vi.spyOn(f.storage, "getObject").mockImplementation(async (...args) => {
+      if (args[1].includes("/native-provider-artifacts/")) {
+        await allColdTargetsChecked.promise;
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      return getObject(...args);
+    });
+    const attempts = inputs.map((input, index) => restoreDurableNativeHarnessBackup({
+      ...input, storage: f.storage, backupRoot: roots[index]!, downloadIdleTimeoutMs: 5_000,
+    }));
+    try {
+      const restored = await Promise.all(attempts);
+      expect(restored).toEqual([true, true, true, true, true]);
+      const harnessKeys = reads.mock.calls.filter(([, key]) => key.includes("/native-harness-backups/")).map(([, key]) => key);
+      expect(new Set(harnessKeys).size).toBe(5);
+      for (const [index, input] of inputs.entries()) {
+        expect(JSON.parse(await readFile(join(roots[index]!, "current/opencode/sessions/history.json"), "utf8"))).toEqual(input.identity);
+      }
+      expect(reads.mock.calls.filter(([, key]) => key.includes("/native-provider-artifacts/"))).toHaveLength(1);
+      const file = (root: string) => join(root, "current/provider-artifacts/opencodeProxy");
+      expect(await Promise.all(roots.map(root => readFile(file(root), "utf8")))).toEqual(roots.map(() => f.original.opencodeProxy));
+      await chmod(file(roots[0]!), 0o600);
+      await writeFile(file(roots[0]!), "private mutation");
+      expect(await readFile(file(roots[1]!), "utf8")).toBe(f.original.opencodeProxy);
+      const laterRoot = join(environment.current.runtimeRoot, randomUUID());
+      ownedHomes.push(laterRoot);
+      await expect(restoreDurableNativeHarnessBackup({
+        ...f, backupRoot: laterRoot, downloadIdleTimeoutMs: 5_000,
+      })).resolves.toBe(true);
+      expect(reads.mock.calls.filter(([, key]) => key.includes("/native-provider-artifacts/"))).toHaveLength(2);
+    } finally {
+      allColdTargetsChecked.resolve();
+      await Promise.allSettled(attempts);
+      reads.mockRestore();
+      probes.mockRestore();
+    }
+  });
+  it.each(["leader stop", "follower stop", "both stop", "object failure"] as const)(
+    "keeps shared artifact cleanup and retry correct after %s",
+    async fault => {
+      const f = await artifactFixture();
+      await persistNativeHarnessBackup(f);
+      const receipt = JSON.parse(await readFile(join(f.root, "manifest.json"), "utf8")).providerArtifacts;
+      const home = join(environment.current.runtimeRoot, randomUUID());
+      ownedHomes.push(home);
+      await mkdir(home);
+      const leaderRoot = join(home, "leader"), followerRoot = join(home, "follower");
+      const leaderStop = new AbortController(), followerStop = new AbortController();
+      const started = deferred(), followerJoined = deferred(), release = deferred(), aborted = deferred();
+      const signalListener = followerStop.signal.addEventListener.bind(followerStop.signal);
+      const joined = vi.spyOn(followerStop.signal, "addEventListener").mockImplementation((...args) => {
+        signalListener(...args);
+        followerJoined.resolve();
+      });
+      const getObject = f.storage.getObject.bind(f.storage);
+      const faultReason = new Error(fault);
+      let requests = 0;
+      let transportStopped = false;
+      const reads = vi.spyOn(f.storage, "getObject").mockImplementation(async (...args) => {
+        if (++requests === 1) {
+          started.resolve();
+          const signal = args[2]?.signal;
+          const onStop = () => { transportStopped = true; aborted.resolve(); };
+          signal?.addEventListener("abort", onStop, { once: true });
+          try {
+            await Promise.race([release.promise, aborted.promise]);
+            signal?.throwIfAborted();
+            if (fault === "object failure") throw faultReason;
+          } finally { signal?.removeEventListener("abort", onStop); }
+        }
+        return getObject(...args);
+      });
+      const leader = restoreNativeProviderArtifacts({ ...f, receipt, targetRoot: leaderRoot, signal: leaderStop.signal });
+      let follower: Promise<void> | undefined;
+      void leader.catch(() => undefined);
+      try {
+        await started.promise;
+        follower = restoreNativeProviderArtifacts({ ...f, receipt, targetRoot: followerRoot, signal: followerStop.signal });
+        void follower.catch(() => undefined);
+        await followerJoined.promise;
+        if (fault === "leader stop" || fault === "both stop") leaderStop.abort(faultReason);
+        if (fault === "follower stop" || fault === "both stop") followerStop.abort(faultReason);
+        if (fault === "both stop") await aborted.promise;
+        release.resolve();
+        const results = await Promise.allSettled([leader, follower]);
+        const neitherRestored = fault === "both stop" || fault === "object failure";
+        expect(results).toEqual(
+          (["leader stop", "follower stop"] as const).map(side => fault === side || neitherRestored
+            ? { status: "rejected", reason: faultReason } : { status: "fulfilled", value: undefined }),
+        );
+        expect(requests).toBe(1);
+        expect(transportStopped).toBe(fault === "both stop");
+        const failed = fault === "follower stop" ? followerRoot : leaderRoot;
+        await expect(stat(failed)).rejects.toHaveProperty("code", "ENOENT");
+        await restoreNativeProviderArtifacts({ ...f, receipt, targetRoot: failed });
+        expect(await readFile(join(failed, "opencodeProxy"), "utf8")).toBe(f.original.opencodeProxy);
+        expect(requests).toBe(2);
+        expect((await fs.readdir(home)).sort()).toEqual(neitherRestored ? ["leader"] : ["follower", "leader"]);
+      } finally {
+        release.resolve();
+        await Promise.allSettled(follower ? [leader, follower] : [leader]);
+        joined.mockRestore();
+        reads.mockRestore();
+      }
+    },
+  );
+  it.each(["download stall", "restore deadline"] as const)("handles a shared harness artifact %s", async fault => {
+    const f = await artifactFixture();
+    await persistNativeHarnessBackup(f);
+    const roots = Array.from({ length: 2 }, () => join(environment.current.runtimeRoot, randomUUID()));
+    ownedHomes.push(...roots);
+    const getObject = f.storage.getObject.bind(f.storage);
+    const started = deferred(), release = deferred();
+    let artifactReads = 0;
+    const reads = vi.spyOn(f.storage, "getObject").mockImplementation(async (...args) => {
+      if (!args[1].includes("/native-provider-artifacts/") || ++artifactReads !== 1) return getObject(...args);
+      started.resolve();
+      const signal = args[2]!.signal!;
+      signal.throwIfAborted();
+      const aborted = deferred();
+      const onStop = () => aborted.resolve();
+      signal.addEventListener("abort", onStop, { once: true });
+      try {
+        await Promise.race([release.promise, aborted.promise]);
+        signal.throwIfAborted();
+        return await getObject(...args);
+      } finally { signal.removeEventListener("abort", onStop); }
+    });
+    try {
+      const stalled = fault === "download stall";
+      const restore = { ...f, downloadIdleTimeoutMs: stalled ? 1_500 : 5_000 };
+      const leader = restoreDurableNativeHarnessBackup({
+        ...restore, backupRoot: roots[0]!, ...(stalled ? {} : { restoreMaxMs: 1_500 }),
+      });
+      await Promise.race([started.promise, leader]);
+      const follower = restoreDurableNativeHarnessBackup({ ...restore, backupRoot: roots[1]! });
+      const outcomes = Promise.allSettled([leader, follower]);
+      if (!stalled) {
+        await leader.catch(() => undefined);
+        release.resolve();
+      }
+      const [first, second] = await outcomes;
+      const rejection = (message: string) => ({
+        status: "rejected", reason: expect.objectContaining({ message,
+          nativeHarnessRestore: expect.objectContaining({ phase: "provider_artifacts" }) }),
+      });
+      expect(first).toEqual(rejection(stalled ? NATIVE_HARNESS_DOWNLOAD_STALLED : NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED));
+      expect(second).toEqual(stalled
+        ? rejection(NATIVE_HARNESS_DOWNLOAD_STALLED) : { status: "fulfilled", value: true });
+      if (first.status === "rejected" && second.status === "rejected") expect(first.reason).not.toBe(second.reason);
+      expect(artifactReads).toBe(1);
+      await expect(stat(join(roots[0]!, "current"))).rejects.toHaveProperty("code", "ENOENT");
+    } finally {
+      release.resolve();
+      reads.mockRestore();
+    }
+  });
+  it.each(["storage service", "database client"] as const)("keeps identical artifact references separate by %s", async boundary => {
+    const f = await artifactFixture();
+    await persistNativeHarnessBackup(f);
+    const receipt = JSON.parse(await readFile(join(f.root, "manifest.json"), "utf8")).providerArtifacts;
+    const home = join(environment.current.runtimeRoot, randomUUID());
+    ownedHomes.push(home);
+    await mkdir(home);
+    const secondStorage = boundary === "storage service"
+      ? createStorageService(createLocalDiskStorageProvider(join(environment.current.runtimeRoot, "durable-objects")))
+      : f.storage;
+    const secondDb = boundary === "database client" ? (await environment.seedRun(randomUUID())).db : f.db;
+    const started = deferred(), release = deferred();
+    const getObject = f.storage.getObject.bind(f.storage);
+    let requests = 0;
+    const reads = vi.spyOn(f.storage, "getObject").mockImplementation(async (...args) => {
+      if (++requests === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return getObject(...args);
+    });
+    const otherReads = secondStorage === f.storage ? reads : vi.spyOn(secondStorage, "getObject");
+    const first = restoreNativeProviderArtifacts({ ...f, receipt, targetRoot: join(home, "first") });
+    try {
+      await started.promise;
+      await restoreNativeProviderArtifacts({ ...f, db: secondDb, storage: secondStorage, receipt, targetRoot: join(home, "second"),
+        signal: AbortSignal.timeout(5_000) });
+      expect(otherReads).toHaveBeenCalledTimes(boundary === "database client" ? 2 : 1);
+    } finally {
+      release.resolve();
+      await first;
+      reads.mockRestore();
+      if (otherReads !== reads) otherReads.mockRestore();
+    }
   });
   it("repairs a missing local launch cache without adding the binaries to each harness backup", async () => {
     const f = await artifactFixture(); await persistNativeHarnessBackup(f);
@@ -283,6 +506,79 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect((await nativeHarnessBackupExpirationService(first.db, { storage: first.storage }).tickCheckpoints()).expiredCheckpoints).toBe(2);
     expect(await first.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, artifact.id))).toHaveLength(0);
     expect(await first.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.artifactId, artifact.id))).toHaveLength(0);
+  });
+  it("admits a later run from the company's ready launch artifact with a lookup and no transfer", async () => {
+    const version = randomUUID(), first = await artifactFixture(version), other = await artifactFixture(version);
+    const second = { ...other, storage: first.storage };
+    const stored = await retainNativeProviderArtifacts({ ...first, source: first.providerArtifacts });
+    const put = vi.spyOn(first.storage, "putFile"), get = vi.spyOn(first.storage, "getObject");
+    let receipt: Awaited<ReturnType<typeof retainReadyNativeProviderArtifacts>> = null;
+    try {
+      const startedAt = performance.now();
+      receipt = await retainReadyNativeProviderArtifacts({ db: second.db, owner: second.owner, manifest: second.manifest,
+        launchRoot: second.launchRoot, accountUid: 1000 });
+      const elapsedMs = performance.now() - startedAt;
+      console.info(`[provider-artifact-gate] ready artifact admission took ${elapsedMs.toFixed(1)} ms`);
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(receipt).toMatchObject({ artifactId: stored.artifactId, closureDigest: stored.closureDigest,
+        providerPackDigest: second.manifest.digest, launchRoot: second.launchRoot, accountUid: 1000 });
+      expect(put).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    } finally { put.mockRestore(); get.mockRestore(); }
+    const [run] = await second.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.runId));
+    expect(run.runnerProfileJson?.nativeProviderArtifacts).toMatchObject({ artifactId: stored.artifactId });
+    const pins = await second.db.select().from(nativeProviderArtifactReferences).where(and(
+      eq(nativeProviderArtifactReferences.artifactId, stored.artifactId), eq(nativeProviderArtifactReferences.runId, second.runId)));
+    expect(pins).toHaveLength(1);
+    const replacement = join(environment.current.runtimeRoot, randomUUID()); ownedHomes.push(replacement); await mkdir(replacement);
+    await restoreNativeProviderArtifacts({ ...second, companyId: second.companyId, receipt: receipt!, targetRoot: join(replacement, "provider-artifacts") });
+    expect(await readFile(join(replacement, "provider-artifacts/opencodeProxy"), "utf8")).toBe(second.original.opencodeProxy);
+  });
+  it("loads only the ready artifact whose launch files match, however many other versions the company keeps", async () => {
+    const version = randomUUID(), first = await artifactFixture(version), other = await artifactFixture(version);
+    const second = { ...other, storage: first.storage };
+    const stored = await retainNativeProviderArtifacts({ ...first, source: first.providerArtifacts });
+    const [kept] = await first.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, stored.artifactId));
+    const descriptor = kept.descriptor as { entries: { name: string; sha256: string }[] };
+    await first.db.insert(nativeProviderArtifacts).values(Array.from({ length: 200 }, (_, index) => ({
+      companyId: second.companyId, status: "ready", reference: { decoy: index },
+      closureDigest: `sha256:${createHash("sha256").update(`decoy ${version} ${index}`).digest("hex")}`,
+      descriptor: { ...descriptor, entries: descriptor.entries.map(entry => entry.name === "opencodeProxy"
+        ? { ...entry, sha256: `sha256:${createHash("sha256").update(`older proxy ${index}`).digest("hex")}` } : entry) },
+    })));
+    const candidates = await readyNativeProviderArtifactCandidates(second.db, second.companyId, second.manifest);
+    expect(candidates.map(row => row.id)).toEqual([stored.artifactId]);
+    await expect(retainReadyNativeProviderArtifacts({ db: second.db, owner: second.owner, manifest: second.manifest,
+      launchRoot: second.launchRoot, accountUid: 1000 })).resolves.toMatchObject({ artifactId: stored.artifactId });
+  });
+  it("captures a launch artifact whose bytes differ from every ready artifact", async () => {
+    const first = await artifactFixture(randomUUID()), second = await artifactFixture(randomUUID());
+    await retainNativeProviderArtifacts({ ...first, source: first.providerArtifacts });
+    await expect(retainReadyNativeProviderArtifacts({ db: second.db, owner: second.owner, manifest: second.manifest,
+      launchRoot: second.launchRoot, accountUid: 1000 })).resolves.toBeNull();
+    const [run] = await second.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.runId));
+    expect(run.runnerProfileJson?.nativeProviderArtifacts).toBeUndefined();
+  });
+  it.each(["upload", "download"] as const)("bounds a stalled %s with its own timeout and real cause", async step => {
+    const f = await artifactFixture();
+    const bounds = { ...nativeProviderArtifactTransferBounds };
+    Object.assign(nativeProviderArtifactTransferBounds, { minimumStepMs: 50, minimumBytesPerSecond: Number.MAX_SAFE_INTEGER });
+    const stalled = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const stall = step === "upload"
+      ? vi.spyOn(f.storage, "putFile").mockImplementation(async input => stalled(input.signal))
+      : vi.spyOn(f.storage, "getObject").mockImplementation(async (_companyId, _key, options) => stalled(options?.signal));
+    try {
+      const failure = retainNativeProviderArtifacts({ ...f, source: f.providerArtifacts });
+      await expect(failure).rejects.toBeInstanceOf(NativeProviderArtifactTransferTimeoutError);
+      await expect(failure).rejects.toMatchObject({ step,
+        message: expect.stringMatching(new RegExp(`^native_provider_artifacts_transfer_timeout: the ${step} of \\d+ bytes did not finish within 1 s$`)),
+      });
+    } finally {
+      stall.mockRestore();
+      Object.assign(nativeProviderArtifactTransferBounds, bounds);
+    }
   });
   it("keeps independent overlapping uploads bounded and retains only their verified winner", async () => {
     const version = randomUUID(), first = await artifactFixture(version), other = await artifactFixture(version);
@@ -441,12 +737,11 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await f.db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: {
       schema: "paperclip.remote-termination.v1", companyId: f.companyId, runId: f.runId, leaseId, provider: "daytona",
       providerLeaseId, state: "destroyed", confirmedAt: confirmedAt.toISOString() },
-      runnerTaskSourceConsumer: { leaseId: consumerLeaseId, runId: consumerRunId, accountIdentity: "owned-fixture-account", identity } } })
+      portableTaskSuccessor: { targetLeaseId: consumerLeaseId, sourceLeaseId: leaseId, operation: { identity } } } })
       .where(eq(environmentLeases.id, leaseId));
     await f.db.insert(environmentLeases).values({ id: consumerLeaseId, companyId: f.companyId, heartbeatRunId: consumerRunId,
-      issueId: f.issueId, provider: "daytona", providerLeaseId: randomUUID(), status: "active", metadata: { runnerTaskSourceRecovery: {
-        schema: "paperclip.runner.source-recovery.v1", sourceLeaseId: leaseId, consumerLeaseId, consumerRunId,
-        accountIdentity: "owned-fixture-account", controllerBootId: f.owner.bootId, controllerGeneration: 1, identity } } });
+      issueId: f.issueId, provider: "daytona", providerLeaseId: randomUUID(), status: "active", metadata: { portableTaskOwnershipReady: true,
+        portableTaskPredecessor: { targetLeaseId: consumerLeaseId, sourceLeaseId: leaseId, operation: { identity } } } });
     const lateCheckpoint = { ...checkpoint, reset: false, changedRecords: new Map([["cursor", checkpoint.records.get("cursor")!]]), removedRecords: [] };
     await expect(nativeRunnerCheckpointWriter(f.db, { ...f.owner, authorityRunId: consumerRunId, generation: 1,
       leaseOwner: "late-source-consumer" })(lateCheckpoint)).rejects.toThrow("native_runner_checkpoint_retired");
@@ -475,6 +770,110 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       .toEqual({ retained: "original checkpoint" });
     expect(await f.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.runId, f.runId))).toHaveLength(1);
   });
+  it.each(["missing", "damaged"] as const)("replaces a local backup with a %s file only after the stored copy is complete", async fault => {
+    const f = await fixture(), request = { ...f, backupRoot: join(f.home, "failover-backups") };
+    await persistNativeHarnessBackup(f);
+    const state = join(f.root, "runner", "runner-state.json"), saved = await readFile(state, "utf8");
+    if (fault === "missing") await fs.rm(state); else await writeFile(state, "damaged");
+    const local = () => readFile(state, "utf8").catch(() => "missing");
+    expect(await restoreDurableNativeHarnessBackup(request)).toBe(true);
+    expect(await local()).toBe(fault);
+    const get = vi.spyOn(f.storage, "getObject").mockRejectedValue(new Error("storage unavailable"));
+    await expect(restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).rejects.toThrow("storage unavailable");
+    expect(await local()).toBe(fault);
+    expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
+    get.mockRestore();
+    expect(await restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).toBe(true);
+    expect(await local()).toBe(saved);
+  });
+
+  // Hold the restore's outer deadline timer so a test fires it at an exact
+  // step instead of racing a short real bound on a loaded machine.
+  function holdRestoreDeadline(restoreMaxMs: number) {
+    const realSetTimeout = globalThis.setTimeout;
+    let fire: (() => void) | undefined;
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, ms, ...args) => {
+      if (ms !== restoreMaxMs) return realSetTimeout(callback, ms, ...args);
+      fire = () => { Reflect.apply(callback, undefined, args); };
+      return realSetTimeout(() => undefined, 2_000_000_000);
+    });
+    return {
+      fire() { if (!fire) throw new Error("restore deadline timer was not armed"); fire(); },
+      restore() { timers.mockRestore(); },
+    };
+  }
+
+  it("names the restore phase and received bytes when the restore deadline fires", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const [row] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const restoreMaxMs = 987_654;
+    const deadline = holdRestoreDeadline(restoreMaxMs);
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive").mockImplementation(
+      async (_archive, _target, signal) => { deadline.fire(); signal?.throwIfAborted(); throw new Error("deadline did not abort"); });
+    try {
+      const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
+      await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
+      await expect(failure).rejects.toMatchObject({ nativeHarnessRestore: {
+        phase: "unpack", receivedBytes: row.reference.byteSize, byteSize: row.reference.byteSize } });
+      expect(readNativeHarnessRestoreError(new Error("runner_harness_state_mismatch: resumed_unavailable",
+        { cause: await failure.catch(error => error) }))).toEqual({ limit: "native_harness_storage_restore_deadline_exceeded",
+        phase: "unpack", receivedBytes: row.reference.byteSize, byteSize: row.reference.byteSize });
+    } finally { unpack.mockRestore(); deadline.restore(); }
+  });
+
+  it("keeps the phase that was running when the deadline fired even if that step finishes afterwards", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const restoreMaxMs = 987_653;
+    const deadline = holdRestoreDeadline(restoreMaxMs);
+    const realUnpack = backupArchive.restoreNativeHarnessArchive;
+    // The unpack ignores the abort and completes, so the restore moves on to
+    // later steps before it next checks the signal.
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive").mockImplementation(
+      async (archive, target) => { deadline.fire(); return realUnpack(archive, target); });
+    try {
+      const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
+      await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
+      await expect(failure).rejects.toMatchObject({ nativeHarnessRestore: { phase: "unpack" } });
+    } finally { unpack.mockRestore(); deadline.restore(); }
+  });
+
+  it("unpacks a restored backup in the backup root and publishes it without copying the tree", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const copy = vi.spyOn(fs, "cp");
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive");
+    try {
+      expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000 })).toBe(true);
+      expect(copy).not.toHaveBeenCalled();
+      expect(unpack).toHaveBeenCalledTimes(1);
+      expect(dirname(unpack.mock.calls[0][1])).toBe(replacement);
+      expect(JSON.parse(await readFile(join(replacement, "current", "codex", "sessions", "history.json"), "utf8")))
+        .toEqual(f.identity);
+      expect((await fs.readdir(replacement)).sort()).toEqual(["current"]);
+    } finally { copy.mockRestore(); unpack.mockRestore(); }
+  });
+
+  it("does not publish a restored backup when the deadline fires after the unpack", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f);
+    const replacement = join(environment.current.runtimeRoot, randomUUID(), "failover-backups");
+    ownedHomes.push(replacement);
+    const restoreMaxMs = 987_652;
+    const deadline = holdRestoreDeadline(restoreMaxMs);
+    const realUnpack = backupArchive.restoreNativeHarnessArchive;
+    const unpack = vi.spyOn(backupArchive, "restoreNativeHarnessArchive").mockImplementation(
+      async (archive, target) => { await realUnpack(archive, target); deadline.fire(); });
+    try {
+      const failure = restoreDurableNativeHarnessBackup({ ...f, backupRoot: replacement, downloadIdleTimeoutMs: 60_000, restoreMaxMs });
+      await expect(failure).rejects.toThrow("native_harness_storage_restore_deadline_exceeded");
+      expect(await fs.readdir(replacement)).toEqual([]);
+    } finally { unpack.mockRestore(); deadline.restore(); }
+  });
+
   it("keeps the last published backup when object storage fails", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
@@ -535,11 +934,14 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect(put).not.toHaveBeenCalled();
     expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toEqual([]);
   });
-  it("defers failed history without treating pre-copy as offline authority", async () => {
+  it("preserves settled failed history of an unselected session through the settled-source owner, never offline authority", async () => {
     const [f] = await offlineFixtures(1);
     expect(await prestageNativeHarnessBackups(f.db, { storage: f.storage, signal: AbortSignal.timeout(15_000) }))
-      .toEqual({ inspected: 1, published: 0, current: 0, deferred: { source_not_successful: 1 } });
-    expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toEqual([]);
+      .toEqual({ inspected: 1, published: 1, current: 0, deferred: {} });
+    expect((await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest)))[0].status).toBe("current");
+    const [preserved] = await f.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "native_harness_backup_preserved"), eq(activityLog.runId, f.runId)));
+    expect(preserved).toMatchObject({ actorId: "native-harness-preservation", details: { scopeDigest: f.scopeDigest, originalFilesRetained: true } });
   });
   it("defers a source being replaced online while offline migration still refuses it", async () => {
     const f = await inactiveFixture();
@@ -745,7 +1147,23 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("native_harness_storage_owner_superseded");
     expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toEqual([]);
   });
-  it.each(["foreign_preparation", "expired_preparation", "dispatching_successor", "foreign_native"])("keeps the selected backup when a released owner has a %s", async state => {
+  it("replaces the selected backup when a released owner's follow-up is still preparing on another server", async () => {
+    const f = await fixture(); await persistNativeHarnessBackup(f); await commitWarmRun(f);
+    const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+    const nextRunId = randomUUID();
+    await f.db.insert(heartbeatRuns).values({ id: nextRunId, companyId: f.companyId, agentId: environment.current.agentId,
+      issueId: f.issueId, status: "running", runtimeMode: "legacy", executionStage: "preparing",
+      controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(Date.now() + 120_000) });
+    await f.db.update(issues).set({ executionRunId: nextRunId }).where(eq(issues.id, f.issueId));
+    const owner = await nativeHarnessBackupOwner(f.db, { companyId: f.companyId, issueId: f.issueId,
+      runId: f.runId, bootId: environment.current.successor.bootId });
+    await persistNativeHarnessBackup({ ...f, owner });
+    const current = (await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest),
+      eq(nativeHarnessBackups.status, "current")))).map(row => row.id);
+    expect(current).toHaveLength(1);
+    expect(current).not.toEqual([before.id]);
+  });
+  it.each(["expired_preparation", "dispatching_successor", "foreign_native"])("keeps the selected backup when a released owner has a %s", async state => {
     const f = await fixture(); await persistNativeHarnessBackup(f); await commitWarmRun(f);
     const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     const nextRunId = randomUUID();

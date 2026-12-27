@@ -42,8 +42,9 @@ import {
   type PrpEvent,
   type PrpStructuredRunResult,
 } from "./codex-app-server-driver.test-support.js";
-import { NativeSessionProtocolIntegrityError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { canonicalJson } from "./codex-driver-values.js";
+import { PROVIDER_STATE_INCOMPATIBLE } from "../../contracts/harness-driver.js";
+import { NativeProviderRecoveryDeadlineError, NativeSessionProtocolIntegrityError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
+import { canonicalJson, parseProviderIdentity } from "./codex-driver-values.js";
 
 function cursorProviderIdentity(mode: unknown) {
   return {
@@ -186,7 +187,9 @@ describe("Codex app-server Codex driver", () => {
     await original.close({ reason: "controller disconnected" });
 
     await expect(driver.recoverSession(snapshot)).resolves.toEqual({
-      recovered: false, reason: "provider resumed with a different tagged session identity",
+      recovered: false,
+      reason: "provider resumed with a different tagged session identity",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
     });
     expect(second.calls.some((call) => call.method === "turn/start")).toBe(false);
   });
@@ -250,6 +253,95 @@ describe("Codex app-server Codex driver", () => {
     });
     expect(second.calls.some((call) => call.method === "turn/start" || call.method === "thread/goal/set")).toBe(false);
   });
+  // Staging: a server replacement left the remote Runner alive mid-turn. The
+  // new controller reattached, verified the same process, and its recovery
+  // read failed with "PRP command session.snapshot timed out". The failure
+  // cleanup then killed the live Runner, so the same-run reattachment found
+  // the process gone and the in-flight turn was lost.
+  describe("a recovery that fails on its way to a live remote Runner", () => {
+    async function recoverWith(fail: (method: string) => Promise<never> | null, signal?: AbortSignal) {
+      const originalTransport = new FakeCodexTransport();
+      const recoveryTransport = new FakeCodexTransport();
+      const request = recoveryTransport.request.bind(recoveryTransport);
+      vi.spyOn(recoveryTransport, "request").mockImplementation(async (method, params) =>
+        fail(method) ?? request(method, params));
+      const close = vi.spyOn(recoveryTransport, "close");
+      // The runnerd transport's restart detach: no turn stop, no suspend, no signal.
+      const detach = vi.fn(async () => {});
+      Object.assign(recoveryTransport, { detachControllerForRestart: detach });
+      const driver = makeDriver([originalTransport, recoveryTransport]);
+      const original = await driver.openSession({
+        runId: "run-runner-kept", normalizedSessionId: "session-runner-kept", workingDirectory: WORKSPACE,
+      });
+      await original.startTurn({ message: { role: "user", text: "Work." } });
+      const checkpoint = await original.snapshot();
+      await original.close({ reason: "controller detached for restart" });
+      const recovery = driver.recoverSession!(checkpoint, { signal: signal ?? new AbortController().signal });
+      return { recovery, close, detach, recoveryTransport };
+    }
+    const rejectRead = (error: Error) => (method: string) => method === "thread/read" ? Promise.reject(error) : null;
+
+    it.each([
+      ["the runner snapshot timed out", new Error("provider_transport_failed: PRP command session.snapshot timed out")],
+      ["the history read failed behind a snapshot timeout (the staging message)", new HarnessReconciliationError(
+        "codex_history_read_failed: thread/turns/list requires supported paginated history; Error: provider_transport_failed: PRP command session.snapshot timed out")],
+    ])("detaches and keeps the Runner and its turn when %s", async (_title, error) => {
+      const { recovery, close, detach, recoveryTransport } = await recoverWith(rejectRead(error));
+      expect(await recovery).toMatchObject({ recovered: false, reason: expect.stringContaining("session.snapshot timed out") });
+      expect(detach).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      expect(recoveryTransport.calls.some(call => ["turn/start", "thread/start", "turn/interrupt"].includes(call.method))).toBe(false);
+    });
+
+    async function abortHungRead(reason: Error, recoversForStop = false) {
+      const controller = new AbortController();
+      const { recovery, close, detach, recoveryTransport } = await recoverWith(method => {
+        if (method !== "thread/read") return null;
+        setTimeout(() => controller.abort(reason), 0);
+        return new Promise<never>(() => {});
+      }, controller.signal);
+      Object.assign(recoveryTransport, { recoversForStop: () => recoversForStop });
+      return { outcome: await recovery.then(() => null, (error: unknown) => error), close, detach };
+    }
+
+    it("still stops the Runner when a Stop ends a hung read", async () => {
+      const { outcome, close, detach } = await abortHungRead(new Error("Stop requested"));
+      expect(outcome).toEqual(new Error("Stop requested"));
+      expect(detach).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close.mock.calls[0]).toEqual([]);
+    });
+
+    it("detaches and keeps the Runner when the provider recovery deadline ends a hung read", async () => {
+      const { outcome, close, detach } = await abortHungRead(new NativeProviderRecoveryDeadlineError(900_000));
+      expect(outcome).toBeInstanceOf(NativeProviderRecoveryDeadlineError);
+      expect(String(outcome)).toContain("native session provider recovery timed out after 900000ms");
+      expect(detach).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+    });
+
+    it("still stops the Runner when the provider recovery deadline ends a Stop's cleanup recovery", async () => {
+      const { outcome, close, detach } = await abortHungRead(new NativeProviderRecoveryDeadlineError(900_000), true);
+      expect(outcome).toBeInstanceOf(NativeProviderRecoveryDeadlineError);
+      expect(detach).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close.mock.calls[0]).toEqual([]);
+    });
+
+    it.each([
+      ["a thrown different-session refusal", new HarnessReconciliationError("thread/read returned a different driver session")],
+      ["an adopted provider identity mismatch", new Error("native_adopted_provider_identity_mismatch")],
+      ["an identity refusal that also timed out", new Error("provider_transport_failed: PRP command session.snapshot timed out; native_adopted_provider_identity_mismatch")],
+      ["an unclassified failure", new Error("codex_history_incomplete: thread/turns/list omitted data")],
+    ])("still stops the Runner after %s", async (_title, error) => {
+      const { recovery, close, detach } = await recoverWith(rejectRead(error));
+      expect(await recovery).toMatchObject({ recovered: false });
+      expect(detach).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close.mock.calls[0]).toEqual([]);
+    });
+  });
+
   it.each([
     "initial-read",
     "reconcile-read",
@@ -302,6 +394,8 @@ describe("Codex app-server Codex driver", () => {
         }),
       ).rejects.toBe(fault);
       expect(close).toHaveBeenCalledTimes(1);
+      // An integrity fault still stops the Runner.
+      expect(close.mock.calls[0]).toEqual([]);
       expect(
         recoveryTransport.calls.some((call) => call.method === "thread/start"),
       ).toBe(false);
@@ -386,7 +480,214 @@ describe("Codex app-server Codex driver", () => {
     await expect(driver.recoverSession?.(snapshot)).resolves.toEqual({
       recovered: false,
       reason: "provider resumed with a different tagged session identity",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
     });
+  });
+
+  it.each([
+    { grokEffort: "minimal", grokDisableWebSearch: true },
+    { grokEffort: "low", grokDisableWebSearch: false },
+    { grokEffort: "medium", grokDisableWebSearch: undefined },
+    { grokEffort: "high", grokDisableWebSearch: true },
+    { grokEffort: "xhigh", grokDisableWebSearch: false },
+    { grokEffort: undefined, grokDisableWebSearch: true },
+    { grokEffort: undefined, grokDisableWebSearch: false },
+  ] as const)(
+    "persists and verifies Grok provider identity fields (%j) across checkpoint and recovery",
+    async ({ grokEffort, grokDisableWebSearch }) => {
+      const providerIdentity = {
+        kind: "acpx",
+        normalizedSessionId: "normalized-grok-recovery",
+        acpxRecordId: "acpx-record-grok-1",
+        backendSessionId: "backend-session-grok-1",
+        agentSessionId: "agent-session-grok-1",
+        profileDigest: `sha256:${"a".repeat(64)}`,
+        workspaceDigest: `sha256:${"b".repeat(64)}`,
+        requestedModel: "grok-4",
+        effectiveModel: "grok-4",
+        permissionMode: "approve-all",
+        ...(grokEffort === undefined ? {} : { grokEffort }),
+        ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
+        providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+      };
+      const mismatchedIdentities = [
+        ...(grokEffort !== undefined
+          ? [
+              {
+                ...providerIdentity,
+                grokEffort: grokEffort === "high" ? "low" : "high",
+              },
+            ]
+          : []),
+        ...(grokDisableWebSearch !== undefined
+          ? [
+              {
+                ...providerIdentity,
+                grokDisableWebSearch: !grokDisableWebSearch,
+              },
+            ]
+          : []),
+      ];
+      const first = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        providerIdentity,
+      );
+      const matchingSecond = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        providerIdentity,
+      );
+      const mismatchTransports = mismatchedIdentities.map(
+        (identity) =>
+          new FakeCodexTransport(
+            "thread-grok-1",
+            "provider-session-grok-1",
+            identity,
+          ),
+      );
+      const driver = makeDriver([first, matchingSecond, ...mismatchTransports]);
+      const original = await driver.openSession({
+        runId: "run-grok-recovery",
+        normalizedSessionId: "normalized-grok-recovery",
+        workingDirectory: WORKSPACE,
+      });
+      const snapshot = await original.snapshot();
+      expect(snapshot.providerIdentity).toEqual(providerIdentity);
+      expect(canonicalJson(snapshot.providerIdentity)).toBe(
+        canonicalJson(providerIdentity),
+      );
+      await original.close({ reason: "transport lost" });
+
+      const recovered = await driver.recoverSession?.(snapshot, {
+        signal: new AbortController().signal,
+      });
+      expect(recovered?.recovered).toBe(true);
+      expect((await recovered!.session!.snapshot()).providerIdentity).toEqual(
+        providerIdentity,
+      );
+      await recovered!.session!.close({ reason: "transport lost again" });
+
+      for (const _mismatch of mismatchedIdentities) {
+        await expect(
+          driver.recoverSession?.(snapshot, {
+            signal: new AbortController().signal,
+          }),
+        ).resolves.toEqual({
+          recovered: false,
+          reason: "provider resumed with a different tagged session identity",
+          failureClass: PROVIDER_STATE_INCOMPATIBLE,
+        });
+      }
+    },
+  );
+
+  it("refuses previous-release Grok checkpoints missing Grok fields as permanently incompatible", async () => {
+    const legacySnapshotIdentity = {
+      kind: "acpx" as const,
+      normalizedSessionId: "normalized-grok-legacy",
+      acpxRecordId: "acpx-record-grok-legacy",
+      backendSessionId: "backend-session-grok-legacy",
+      agentSessionId: "agent-session-grok-legacy",
+      profileDigest: `sha256:${"a".repeat(64)}`,
+      workspaceDigest: `sha256:${"b".repeat(64)}`,
+      requestedModel: "grok-4",
+      effectiveModel: "grok-4",
+      permissionMode: "approve-all" as const,
+      providerLifetimeFenceCandidates: [60_001, 60_002, 60_003] as const,
+    };
+    const liveIdentityWithGrokFields = {
+      ...legacySnapshotIdentity,
+      grokEffort: "high" as const,
+      grokDisableWebSearch: true,
+    };
+    const first = new FakeCodexTransport(
+      "thread-grok-legacy",
+      "provider-session-grok-legacy",
+      legacySnapshotIdentity,
+    );
+    const resumedDriverMismatch = new FakeCodexTransport(
+      "thread-grok-legacy",
+      "provider-session-grok-legacy",
+      liveIdentityWithGrokFields,
+    );
+    const resumedAdoptedMismatch = new FakeCodexTransport(
+      "thread-grok-legacy",
+      "provider-session-grok-legacy",
+      liveIdentityWithGrokFields,
+    );
+    resumedAdoptedMismatch.rejectMethods.set(
+      "thread/resume",
+      new Error(
+        "native_adopted_provider_identity_mismatch: session.resumed did not match the exact durable checkpoint (providerIdentity)",
+      ),
+    );
+    const driver = makeDriver([
+      first,
+      resumedDriverMismatch,
+      resumedAdoptedMismatch,
+    ]);
+    const original = await driver.openSession({
+      runId: "run-grok-legacy",
+      normalizedSessionId: "normalized-grok-legacy",
+      workingDirectory: WORKSPACE,
+    });
+    const legacySnapshot = await original.snapshot();
+    await original.close({ reason: "deploy cutover" });
+
+    await expect(
+      driver.recoverSession?.(legacySnapshot, {
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toEqual({
+      recovered: false,
+      reason: "provider resumed with a different tagged session identity",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
+    });
+    await expect(
+      driver.recoverSession?.(legacySnapshot, {
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toMatchObject({
+      recovered: false,
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
+    });
+  });
+
+  it("rejects malformed Grok provider identity fields when parsing", () => {
+    const base = {
+      kind: "acpx",
+      normalizedSessionId: "normalized-grok-parse",
+      acpxRecordId: "acpx-record-grok-1",
+      backendSessionId: "backend-session-grok-1",
+      agentSessionId: "agent-session-grok-1",
+      profileDigest: `sha256:${"a".repeat(64)}`,
+      workspaceDigest: `sha256:${"b".repeat(64)}`,
+      requestedModel: "grok-4",
+      effectiveModel: "grok-4",
+      permissionMode: "approve-all",
+      providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+    };
+    expect(
+      parseProviderIdentity({
+        ...base,
+        grokEffort: "high",
+        grokDisableWebSearch: false,
+      }),
+    ).toEqual({
+      ...base,
+      grokEffort: "high",
+      grokDisableWebSearch: false,
+    });
+    expect(() =>
+      parseProviderIdentity({ ...base, grokEffort: "ultra" }),
+    ).toThrow("Grok effort");
+    expect(() =>
+      parseProviderIdentity({ ...base, grokDisableWebSearch: "true" }),
+    ).toThrow("Grok web search policy");
+    expect(() =>
+      parseProviderIdentity({ ...base, grokDisableWebSearch: null }),
+    ).toThrow("Grok web search policy");
   });
 
   it("resumes and reconciles the exact provider thread after transport loss", async () => {
@@ -483,6 +784,42 @@ describe("Codex app-server Codex driver", () => {
     });
   });
 
+  describe("a Codex turn that completed while no controller was attached", () => {
+    async function recoverCompleted(status: string) {
+      const first = new FakeCodexTransport();
+      const second = Object.assign(new FakeCodexTransport(), {
+        controllerAcceptedTurnId: () => null,
+        controllerAcceptedCompletedTurnId: () => "turn-1",
+      });
+      second.readResponse = { thread: { id: "thread-1", sessionId: "provider-session-1", cwd: WORKSPACE,
+        turns: [{ id: "turn-1", status, items: [] }] } };
+      const driver = makeDriver([first, second]);
+      const original = await driver.openSession({ runId: "run-completed", normalizedSessionId: "normalized-completed", workingDirectory: WORKSPACE });
+      const snapshot = await original.snapshot();
+      await original.close({ reason: "controller restarted" });
+      const recovery = await driver.recoverSession!(snapshot);
+      expect(recovery).toMatchObject({ recovered: true });
+      second.push("turn/started", { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress", items: [] } });
+      second.push("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "completed", items: [] } });
+      return recovery.session!;
+    }
+
+    it("adopts the accepted turn when provider history shows it completed", async () => {
+      const recovered = await recoverCompleted("completed");
+      const events = await collectUntilTerminal(recovered.events());
+      expect(events.filter(event => event.eventType.startsWith("turn.")).map(event => [event.eventType, event.turnId]))
+        .toEqual(expect.arrayContaining([["turn.accepted", "turn-1"], ["turn.completed", "turn-1"]]));
+      expect(events.find(event => event.eventType === "session.failed")).toBeUndefined();
+      await recovered.close({ reason: "test complete" });
+    });
+
+    it("leaves a turn the runner reports lost to the restart continuation", async () => {
+      const recovered = await recoverCompleted("failed");
+      expect((await recovered.snapshot()).activeTurnId ?? null).toBeNull();
+      await recovered.close({ reason: "test complete" });
+    });
+  });
+
   it("rejects a recovered provider thread outside the assigned workspace", async () => {
     const first = new FakeCodexTransport();
     const second = new FakeCodexTransport();
@@ -514,7 +851,7 @@ describe("Codex app-server Codex driver", () => {
     await expect(driver.recoverSession?.(snapshot)).resolves.toEqual({
       recovered: false,
       reason: expect.stringContaining(
-        "Codex working directory is outside the assigned workspace",
+        "Agent working directory is outside the assigned workspace",
       ),
     });
   });
@@ -1673,6 +2010,182 @@ describe("Codex app-server Codex driver", () => {
     expect(result).toMatchObject({ success: true });
     expect(handler).toHaveBeenCalledWith(expect.objectContaining({ tool: "github_search", threadId: "thread-1" }));
     await recovery.session?.close({ reason: "test done" });
+  });
+
+  it("preserves the original typed cause when session recovery fails", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    (second as CodexAppServerTransport).prepareConversationResume = async () => {
+      throw mismatchError;
+    };
+    const original = await makeDriver([first]).openSession({
+      runId: "run-recovery-cause",
+      normalizedSessionId: "normalized-recovery-cause",
+      workingDirectory: WORKSPACE,
+    });
+    const snapshot = await original.snapshot();
+    await original.close({ reason: "interrupt before resume" });
+
+    const recovery = await makeDriver([second]).recoverSession!(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: expect.stringContaining("Plugin-provided Runner execution operation unavailable"),
+    });
+    expect(recovery.cause).toBe(mismatchError);
+  });
+
+  it("retries boundedly when thread/read initially omits a persisted active turn and reconciles once it flushes", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-flush-lag",
+      normalizedSessionId: "session-reconcile-flush-lag",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    expect(checkpoint.activeTurnId).toBe("turn-1");
+    await original.close({ reason: "controller disconnected before turn flush" });
+
+    // Pre-resume read + first reconcile read both miss the un-flushed turn;
+    // the next reconcile poll observes the flushed terminal turn.
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls <= 2) {
+          return { data: [], nextCursor: null };
+        }
+        second.readResponse = {
+          thread: {
+            id: "thread-1",
+            sessionId: "provider-session-1",
+            cwd: WORKSPACE,
+            turns: [{ id: "turn-1", status: "completed", items: [] }],
+          },
+        };
+      }
+      return baseRequest(method, params);
+    });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery).toMatchObject({ recovered: true });
+    expect(turnListCalls).toBe(3);
+    expect(await recovery.session!.snapshot()).toMatchObject({ activeTurnId: null });
+    await recovery.session!.close({ reason: "test done" });
+  });
+
+  it("settles cleanly if a live turn/completed notification arrives during the missing-turn reconcile retry wait", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-live-complete",
+      normalizedSessionId: "session-reconcile-live-complete",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected before live terminal" });
+
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls === 2) {
+          setTimeout(() => {
+            second.push("turn/completed", {
+              threadId: "thread-1",
+              turn: { id: "turn-1", status: "completed", items: [] },
+            });
+          }, 20);
+        }
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery).toMatchObject({ recovered: true });
+    expect(await recovery.session!.snapshot()).toMatchObject({ activeTurnId: null });
+    await recovery.session!.close({ reason: "test done" });
+  });
+
+  it("still fails closed with HarnessReconciliationError when a persisted active turn remains missing after bounded retries", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-permanently-missing",
+      normalizedSessionId: "session-reconcile-permanently-missing",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected with lost turn" });
+
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery).toMatchObject({
+      recovered: false,
+      reason: expect.stringContaining("persisted active turn turn-1 is missing from thread/read"),
+    });
+    // 1 pre-resume read + 1 initial reconcile read + 3 bounded retries = 5 total.
+    expect(turnListCalls).toBe(5);
+  });
+
+  it("cancels the missing-turn reconcile retry wait immediately when recovery is aborted", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-abort-retry",
+      normalizedSessionId: "session-reconcile-abort-retry",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected before cancel" });
+
+    const abortController = new AbortController();
+    const abortReason = new Error("recovery cancelled during reconcile retry");
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls === 2) {
+          setTimeout(() => abortController.abort(abortReason), 10);
+        }
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    await expect(driver.recoverSession!(checkpoint, { signal: abortController.signal }))
+      .rejects.toThrow("recovery cancelled during reconcile retry");
+    // Wait past the first retry backoff (100ms) and verify no stray read ran after abort.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(turnListCalls).toBe(2);
   });
 
 });

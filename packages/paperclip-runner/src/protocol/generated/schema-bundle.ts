@@ -729,7 +729,8 @@ export const commandV3Schema = {
         "session.goal.get",
         "session.goal.set",
         "session.goal.clear",
-        "external_provider.operation"
+        "external_provider.operation",
+        "runner.attachment.download"
       ]
     },
     "issuedAt": {
@@ -1199,6 +1200,30 @@ export const commandV3Schema = {
         },
         "type": "object"
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "turn.start"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "providerStartedTurns": {
+                "$ref": "https://paperclip.dev/schemas/prp/v3/provider-turn.schema.json#/$defs/controllerOptIn"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "type": "object"
+      }
     }
   ],
   "additionalProperties": true
@@ -1223,6 +1248,7 @@ export const providerDescriptorSchema = {
         "opencode",
         "claude_managed",
         "aws_agentcore",
+        "azure_foundry",
         "acpx",
         "openai_dot",
         "grok_bot",
@@ -1236,6 +1262,7 @@ export const providerDescriptorSchema = {
         "opencode_server",
         "claude_managed_agents_api",
         "aws_agentcore_harness_api",
+        "azure_foundry_agent_api",
         "acpx_runtime",
         "openai_dot_mcp",
         "grok_bot_mcp",
@@ -1265,6 +1292,7 @@ export const providerDescriptorSchema = {
       "enum": [
         "anthropic_managed_agents",
         "aws_bedrock_agentcore_harness",
+        "azure_foundry_agent",
         "openai_dot",
         "grok_bot",
         "muse"
@@ -1488,6 +1516,19 @@ export const providerDescriptorSchema = {
         {
           "properties": {
             "provider": {
+              "const": "azure_foundry"
+            },
+            "driver": {
+              "const": "azure_foundry_agent_api"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
               "const": "acpx"
             },
             "driver": {
@@ -1630,6 +1671,28 @@ export const providerDescriptorSchema = {
           "endpointQualifier",
           "memoryId",
           "eventExpiryDays"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "azure_foundry"
+          }
+        },
+        "required": [
+          "provider"
+        ]
+      },
+      "then": {
+        "properties": {
+          "service": {
+            "const": "azure_foundry_agent"
+          }
+        },
+        "required": [
+          "service"
         ]
       }
     },
@@ -3596,6 +3659,12 @@ export const usageSchema = {
       ],
       "maxLength": 240
     },
+    "upstreamProvider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "description": "Host that served the request when the provider routes across hosts, such as an OpenRouter upstream provider."
+    },
     "cumulative": {
       "$ref": "#/$defs/measurement"
     },
@@ -3970,7 +4039,7 @@ export const questionSetSchema = {
       ],
       "properties": {
         "enabled": {
-          "const": true
+          "type": "boolean"
         },
         "label": {
           "type": "string",
@@ -4856,8 +4925,7 @@ export const resultSchema = {
             "retry",
             "delegated_issue",
             "response_wake",
-            "monitor",
-            "case_handoff"
+            "monitor"
           ]
         },
         "summary": {
@@ -4867,31 +4935,8 @@ export const resultSchema = {
         "idempotencyKey": {
           "type": "string",
           "minLength": 1
-        },
-        "handoffId": {
-          "type": "string",
-          "minLength": 1
         }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "const": "case_handoff"
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "required": [
-              "handoffId"
-            ]
-          }
-        }
-      ],
       "additionalProperties": true
     }
   },
@@ -4970,6 +5015,12 @@ export const eventSchema = {
         "runner",
         "control_plane"
       ]
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "The runner process generation that emitted the event. A consumer records an event from an earlier generation for a turn that is not active as history; it never fails the current turn."
     },
     "runId": {
       "type": "string",
@@ -5754,6 +5805,12 @@ export const eventV2Schema = {
         "control_plane"
       ]
     },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "The runner process generation that emitted the event. A consumer records an event from an earlier generation for a turn that is not active as history; it never fails the current turn."
+    },
     "runId": {
       "type": "string",
       "minLength": 1,
@@ -6089,6 +6146,12 @@ export const eventV3Schema = {
         "control_plane"
       ]
     },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "The runner process generation that emitted the event. A consumer records an event from an earlier generation for a turn that is not active as history; it never fails the current turn."
+    },
     "runId": {
       "type": "string",
       "minLength": 1,
@@ -6222,6 +6285,7 @@ export const eventV3Schema = {
         "external_provider.dispatch_requested",
         "external_provider.operation_settled",
         "external_provider.input_available",
+        "runner.attachment.settled",
         "auth.credentials.updated",
         "runtime.activity.recorded"
       ]
@@ -6780,6 +6844,54 @@ export const eventV3Schema = {
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "eventType": {
+            "const": "turn.started"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "origin": {
+                "$ref": "https://paperclip.dev/schemas/prp/v3/provider-turn.schema.json#/$defs/origin"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "eventType": {
+            "const": "turn.completed"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "awaitingProviderTurn": {
+                "$ref": "https://paperclip.dev/schemas/prp/v3/provider-turn.schema.json#/$defs/awaitingProviderTurn"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "type": "object"
+      }
     }
   ],
   "additionalProperties": true
@@ -6948,6 +7060,24 @@ export const sessionGoalSchema = {
   }
 } as const;
 
+export const providerTurnSchema = {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperclip.dev/schemas/prp/v3/provider-turn.schema.json",
+  "title": "PRP provider-started turn markers",
+  "description": "Marks a turn the provider started without a controller turn.start, a completed turn after which the Runner keeps the provider to await one, and the controller's per-turn opt-in on turn.start. Without the opt-in the Runner never awaits, never suppresses run.terminal and never surfaces a provider-started turn.",
+  "$defs": {
+    "origin": {
+      "const": "provider"
+    },
+    "awaitingProviderTurn": {
+      "const": true
+    },
+    "controllerOptIn": {
+      "type": "boolean"
+    }
+  }
+} as const;
+
 export const fixtureSchema = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://paperclip.dev/schemas/prp/v1/fixture.schema.json",
@@ -7077,5 +7207,6 @@ export const prpSchemaBundle = {
   "event-v2": eventV2Schema,
   "event-v3": eventV3Schema,
   "session-goal": sessionGoalSchema,
+  "provider-turn": providerTurnSchema,
   "fixture": fixtureSchema,
 } as const;

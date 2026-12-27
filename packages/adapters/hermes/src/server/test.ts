@@ -11,6 +11,7 @@ import type {
   AdapterEnvironmentCheck,
 } from "@paperclipai/adapter-utils";
 
+import { HOST_PROCESS_RESTRICTED_CODE, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
@@ -132,6 +133,23 @@ function checkModel(
   };
 }
 
+function isLoopbackBaseUrl(baseUrl: string): boolean {
+  if (!baseUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname;
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]"
+  );
+}
+
 async function checkApiKeys(
   config: Record<string, unknown>,
   detectedConfig: Awaited<ReturnType<typeof detectModel>> | null,
@@ -147,12 +165,14 @@ async function checkApiKeys(
 
   // Also read ~/.hermes/.env — Hermes stores API keys there by default and does
   // not export them to the parent process, so Paperclip's process.env won't
-  // contain them.  Parsing this file ensures the environment test reports
-  // accurate results for keys that Hermes already knows about.
+  // contain them. Parsing the active Hermes home's file reports keys already
+  // configured for this agent without exposing their values.
   const hermesEnvKeys: Record<string, string> = {};
   try {
     const homeDir = process.env.HOME || process.env.USERPROFILE || "/root";
-    const hermesEnvPath = `${homeDir}/.hermes/.env`;
+    const hermesHome =
+      asString(envConfig.HERMES_HOME) || process.env.HERMES_HOME || `${homeDir}/.hermes`;
+    const hermesEnvPath = `${hermesHome}/.env`;
     const content = readFileSync(hermesEnvPath, "utf-8");
     for (const line of content.split("\n")) {
       const trimmed = line.trim();
@@ -234,10 +254,19 @@ async function checkApiKeys(
     };
   }
 
+  if (modelMatchesRequested && detectedConfig?.baseUrl && isLoopbackBaseUrl(detectedConfig.baseUrl)) {
+    return {
+      level: "info",
+      message: `Hermes config points the requested model at a local inference endpoint (${detectedConfig.baseUrl})`,
+      hint: "Skipping the missing API-key warning for a configured loopback inference endpoint.",
+      code: "hermes_local_endpoint_no_api_key",
+    };
+  }
+
   return {
     level: "warn",
     message: "No LLM API keys found in environment",
-    hint: "Set API keys in the agent's env secrets or ~/.hermes/.env. Hermes supports: ANTHROPIC_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, ZAI_API_KEY, KIMI_API_KEY, MINIMAX_API_KEY",
+    hint: "Set API keys in the agent's env secrets or Hermes profile, or configure a local endpoint such as Ollama in config.yaml.",
     code: "hermes_no_api_keys",
   };
 }
@@ -264,6 +293,15 @@ async function checkProviderConsistency(
     detectedApiMode: detectedConfig?.apiMode,
     model,
   });
+
+  if (resolved === "ollama" && !detectedConfig?.baseUrl) {
+    return {
+      level: "warn",
+      message: "Ollama is selected, but Hermes has no Ollama endpoint configured.",
+      hint: "Set providers.ollama.base_url in the Hermes config.yaml inside this agent's HERMES_HOME.",
+      code: "hermes_ollama_endpoint_missing",
+    };
+  }
 
   // If provider was explicitly set but doesn't match what Hermes config says,
   // that's worth flagging.
@@ -332,6 +370,11 @@ export async function testEnvironment(
   const command = resolveHermesCommand(config);
   const checks: AdapterEnvironmentCheck[] = [];
 
+  if (await hostProcessesRestricted()) {
+    checks.push({ level: "error", code: HOST_PROCESS_RESTRICTED_CODE, message: "This instance runs agents only in the managed sandbox, which Hermes does not support." });
+    return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };
+  }
+
   // Managed connections must prove the selected destination with the isolated
   // runtime environment. Host credentials and ~/.hermes are not evidence.
   if (config.managedAiRouting) {
@@ -389,7 +432,8 @@ export async function testEnvironment(
   // 5. Detect Hermes config once for the remaining checks.
   let detectedConfig: Awaited<ReturnType<typeof detectModel>> | null = null;
   try {
-    detectedConfig = await detectModel();
+    const env = (config.env ?? {}) as Record<string, unknown>;
+    detectedConfig = await detectModel(undefined, asString(env.HERMES_HOME));
   } catch {
     // Non-fatal
   }

@@ -11,6 +11,7 @@ function providerLabel(provider: string): string {
   if (provider === "openai-codex") return "OpenAI Codex";
   if (provider === "kimi-coding") return "Kimi Coding";
   if (provider === "minimax-cn") return "MiniMax China";
+  if (provider === "ollama") return "Ollama";
   return provider
     .split("-")
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
@@ -29,7 +30,7 @@ export function getConfigSchema(): AdapterConfigSchema {
           value: provider,
           label: providerLabel(provider),
         })),
-        hint: "Usually auto. Set this only when Hermes cannot infer the provider from the model or ~/.hermes/config.yaml.",
+        hint: "Usually auto. For local Ollama, select Ollama and configure providers.ollama.base_url in the Hermes profile.",
       },
       {
         key: "timeoutSec",

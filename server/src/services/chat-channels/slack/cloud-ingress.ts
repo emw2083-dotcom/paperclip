@@ -1,3 +1,4 @@
+import { receiveSlackCloudCallback } from "./cloud-callback.js";
 import type { Db } from "@paperclipai/db";
 import { chatEndpoints, toolConnections } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
@@ -26,10 +27,23 @@ export function createSlackCloudEventIngress(db: Db, options: {
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   resolveCredentials: ReturnType<typeof createChatCredentials>["resolveCredentials"];
   runtimeGeneration(endpoint: EndpointRow): number;
+  handleFormReceipt?(event: SlackCloudEvent): Promise<void>;
+  connectorIdentity?(companyId?: string): { instanceId: string; environment: string } | undefined | Promise<{ instanceId: string; environment: string } | undefined>;
   handleWebhook(publicId: string, provider: "slack", request: Request, expectedGeneration: number): Promise<Response>;
 }) {
   return registerSlackCloudEventIngress(db, async event => {
-    const value = event.payload.slackEvent;
+    if (event.payload.slackFormOpen !== undefined) {
+      if (!options.handleFormReceipt) throw new SlackCloudReceiptError("form_owner_not_ready", "retry");
+      return options.handleFormReceipt(event);
+    }
+    const callback = event.payload.slackCallback !== undefined;
+    const rawCallback = callback && event.payload.slackCallback && typeof event.payload.slackCallback === "object" && !Array.isArray(event.payload.slackCallback)
+      ? (event.payload.slackCallback as Record<string, unknown>)
+      : undefined;
+    const hintedCompanyId = typeof rawCallback?.companyId === "string" ? rawCallback.companyId : undefined;
+    const identity = callback ? await options.connectorIdentity?.(hintedCompanyId) : undefined;
+    if (callback && !identity) throw new SlackCloudReceiptError("callback_identity_unavailable", "retry");
+    const value = callback ? event.payload.slackCallback : event.payload.slackEvent;
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new SlackCloudReceiptError("invalid_receipt", "invalid");
     const packet = value as Record<string, unknown>;
     if (typeof packet.endpointId !== "string" || !/^[a-f0-9-]{36}$/i.test(packet.endpointId))
@@ -45,7 +59,9 @@ export function createSlackCloudEventIngress(db: Db, options: {
       const endpoint = current.endpoint;
       if (packet.companyId !== endpoint.companyId || packet.publicId !== endpoint.publicId
         || packet.connectionId !== endpoint.connectionId || packet.runtimeGeneration !== options.runtimeGeneration(endpoint)) return null;
-      const enrolled = (endpoint.setup as InternalSetupState).slackCloudEvents;
+      const setup = endpoint.setup as InternalSetupState;
+      if (callback && setup.slackCloudInstanceId !== identity?.instanceId) throw new SlackCloudReceiptError("callback_instance_changed", "attention");
+      const enrolled = setup.slackCloudEvents;
 
       if (!enrolled) throw new Error("Slack Cloud enrollment is not locally committed");
       if (enrolled.version !== 1 || enrolled.runtimeGeneration !== options.runtimeGeneration(endpoint)
@@ -57,6 +73,11 @@ export function createSlackCloudEventIngress(db: Db, options: {
         bindingId: enrolled.bindingId, teamId: enrolled.teamId, appId: enrolled.appId, signingSecret };
     });
     if (!binding) return;
+    if (callback) {
+      if (!binding || !identity) return;
+      return receiveSlackCloudCallback(event, { ...binding, ...identity },
+        request => options.handleWebhook(binding.publicId, "slack", request, binding.runtimeGeneration));
+    }
     await receiveSlackCloudEvent(event, binding,
       request => options.handleWebhook(binding.publicId, "slack", request, binding.runtimeGeneration));
   });

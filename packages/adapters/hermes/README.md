@@ -19,7 +19,7 @@ type keys did not change during package consolidation.
 
 This adapter provides:
 
-- **8 inference providers** — Anthropic, OpenRouter, OpenAI, Nous, OpenAI Codex, ZAI, Kimi Coding, MiniMax
+- **Multi-provider inference** — cloud providers plus local Ollama endpoints
 - **Skills integration** — Scans both Paperclip-managed and Hermes-native skills (`~/.hermes/skills/`), with sync/list/resolve APIs
 - **Structured transcript parsing** — Raw Hermes stdout is parsed into typed `TranscriptEntry` objects so Paperclip renders proper tool cards with status icons and expand/collapse
 - **Rich post-processing** — Converts Hermes ASCII banners, setext headings, and `+--+` table borders into clean GFM markdown
@@ -42,7 +42,7 @@ This adapter provides:
 | Sub-agent delegation | ❌ | ❌ | ✅ Parallel sub-tasks |
 | Context compression | ❌ | ❌ | ✅ Auto-compresses long conversations |
 | MCP client | ❌ | ❌ | ✅ Connect to any MCP server |
-| Multi-provider | Anthropic only | OpenAI only | ✅ 8 providers out of the box |
+| Multi-provider | Anthropic only | OpenAI only | ✅ Cloud providers plus local Ollama |
 
 ## Installation
 
@@ -54,7 +54,7 @@ normal Paperclip use.
 
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) installed (`pip install hermes-agent`)
 - Python 3.10+
-- At least one LLM API key (Anthropic, OpenRouter, or OpenAI)
+- A configured inference provider: an API key for a hosted provider or a local endpoint such as Ollama
 
 ## Quick Start
 
@@ -97,7 +97,7 @@ In the Paperclip UI or via API, create an agent with adapter type `hermes_local`
   "adapterConfig": {
     "model": "anthropic/claude-sonnet-4",
     "maxIterations": 50,
-    "timeoutSec": 300,
+    "timeoutSec": 1800,
     "persistSession": true,
     "enabledToolsets": ["terminal", "file", "web"]
   }
@@ -221,8 +221,8 @@ Create issues in Paperclip and assign them to your Hermes agent. On each heartbe
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `model` | string | `anthropic/claude-sonnet-4` | Model in `provider/model` format |
-| `provider` | string | *(auto-detected)* | API provider: `auto`, `openrouter`, `nous`, `openai-codex`, `zai`, `kimi-coding`, `minimax`, `minimax-cn` |
-| `timeoutSec` | number | `300` | Execution timeout in seconds |
+| `provider` | string | *(auto-detected)* | API provider: `auto`, `ollama`, `openrouter`, `nous`, `openai-codex`, `zai`, `kimi-coding`, `minimax`, `minimax-cn` |
+| `timeoutSec` | number | `1800` | Execution timeout in seconds |
 | `graceSec` | number | `10` | Grace period before SIGKILL |
 
 ### Tools
@@ -232,6 +232,39 @@ Create issues in Paperclip and assign them to your Hermes agent. On each heartbe
 | `toolsets` | string | *(all)* | Comma-separated toolsets to enable (e.g. `"terminal,file,web"`) |
 
 Available toolsets: `terminal`, `file`, `web`, `browser`, `code_execution`, `vision`, `mcp`, `creative`, `productivity`
+
+### Local Ollama with Llama
+
+Hermes can use Ollama as a local inference endpoint. Install Ollama, pull a
+tool-capable Llama model, and configure the Hermes profile used by the Paperclip
+agent:
+
+```yaml
+model:
+  default: llama3.3
+  provider: ollama
+
+providers:
+  ollama:
+    base_url: http://127.0.0.1:11434/v1
+```
+
+Use the exact tag from `ollama list`. Model and quantization tool-calling
+capabilities vary, so verify that the chosen model can use Hermes tools before
+depending on it for autonomous tasks. Ollama does not require an API key.
+Paperclip must be able to reach the Ollama endpoint from its server process;
+loopback addresses refer to that host or container.
+
+Set `HERMES_HOME` for the agent to a dedicated directory. Hermes keeps
+persistent memory and searchable session history under its home; separate
+homes keep different Paperclip agents' memories isolated. Keep
+`persistSession: true` to resume task sessions across Paperclip heartbeats.
+
+The adapter bundles additional Paperclip-managed skills for persistent-memory
+recall, web research, and authorized reverse engineering. Hermes also includes
+a large native skill collection and its own terminal, file, web, browser, and
+other toolsets. Enable the relevant skills and toolsets in the agent
+configuration.
 
 ### Session & Workspace
 

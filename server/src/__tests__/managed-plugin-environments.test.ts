@@ -19,6 +19,9 @@ import { fillUnsetInstanceDefault } from "../services/managed-instance-default.j
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
 import { createLifecycleStore } from "../modules/agent-lifecycle/adapters/postgres.js";
+import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
+import { resolveAgentRunnerTargetForCompany } from "../services/agent-runner-selection.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const PLUGIN_KEY = "example.remote-host-plugin";
 const MARKER = `${PLUGIN_KEY}:tasks`;
@@ -92,7 +95,10 @@ const support = await getEmbeddedPostgresTestSupport();
       manifestJson: {
         agentLifecycle: true,
         capabilities: ["agents.lifecycle.manage", "environment.drivers.register"],
-        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true }],
+        environmentDrivers: [
+          { driverKey: "tasks", requiresAgent: true, supportsTasks: true },
+          { driverKey: "other", requiresAgent: true, supportsTasks: true },
+        ],
       } as never,
     });
   });
@@ -240,6 +246,14 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await instanceDefault()).toBeNull();
     });
 
+    it("persists the configured Runner lifecycle mode on boot and on change", async () => {
+      for (const runnerLifecycleMode of ["per_turn", "warm"]) {
+        await boot([{ ...remoteHostEntry, runnerLifecycleMode }]);
+        const [row] = await pluginRows();
+        expect(row?.config).toMatchObject({ runnerLifecycleMode, driverConfig: { normalized: true } });
+      }
+    });
+
     it("archives the row while the plugin is down and reactivates it when the worker recovers", async () => {
       await boot();
       running = false;
@@ -357,15 +371,117 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await instanceDefault()).toBeNull();
     });
 
-    it("prepares a new agent that follows the default with the plugin, and one set to the sandbox without it", async () => {
-      await boot();
+    it("uses the same environment for lifecycle plugin selection and the provisioning request", async () => {
+      await boot([defaultEntry, { ...remoteHostEntry, name: "Other Host", driverKey: "other" }]);
+      const other = await environmentService(db).findManagedPluginEnvironment({ pluginKey: PLUGIN_KEY, driverKey: "other" });
+      expect(other).toBeDefined();
       const sandboxId = await sandboxRow();
       const companyId = await company();
-      const selection = async (id: string) =>
-        createLifecycleDriver(db, { call } as never)
-          .requiredPluginIds((await createLifecycleStore(db, createAgentLifecycleEffects()).get(id))!);
-      expect(await selection(await agent(companyId, null))).toEqual([pluginId]);
-      expect(await selection(await agent(companyId, sandboxId))).toEqual([]);
+      const invoke = vi.fn(async (_pluginId: string, _method: string, request: { operationId: string; version: number }) =>
+        ({ operationId: request.operationId, version: request.version, status: "complete" }));
+      const driver = createLifecycleDriver(db, { call: invoke } as never);
+      const store = createLifecycleStore(db, createAgentLifecycleEffects());
+      for (const environmentId of [null, other!.id, sandboxId]) {
+        const id = await agent(companyId, environmentId, { lifecycleState: "preparing" });
+        await db.update(agents).set({
+          lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0 },
+        }).where(eq(agents.id, id));
+        const snapshot = (await store.get(id))!;
+        expect(await driver.requiredPluginIds(snapshot)).toEqual(environmentId === sandboxId ? [] : [pluginId]);
+        await expect(driver.runPlugin(snapshot, pluginId)).resolves.toBe("complete");
+      }
+      expect(invoke.mock.calls[0]?.[2]).toMatchObject({ phase: "preparing", environmentDriverKey: "tasks" });
+      expect(invoke.mock.calls[1]?.[2]).toMatchObject({ phase: "preparing", environmentDriverKey: "other" });
+      expect(invoke.mock.calls[2]?.[2]).not.toHaveProperty("environmentDriverKey");
+    });
+
+    it("prefers active platform-managed plugin environments over legacy managed sandbox for fallback resolution while keeping findManagedSandboxEnvironment strictly on driver=sandbox", async () => {
+      const companyId = await company();
+      const legacySandboxId = await sandboxRow();
+      await db.update(environments).set({ name: "Paperclip Sandbox (Legacy)" }).where(eq(environments.id, legacySandboxId));
+      await boot([
+        { ...remoteHostEntry, name: "Paperclip Sandbox", driverKey: "other", instanceDefault: false },
+        { ...remoteHostEntry, name: "Paperclip Computer", driverKey: "tasks", instanceDefault: true },
+      ]);
+      const computer = (await environmentService(db).findManagedPluginEnvironment({ pluginKey: PLUGIN_KEY, driverKey: "tasks" }))!;
+      const pluginSandbox = (await environmentService(db).findManagedPluginEnvironment({ pluginKey: PLUGIN_KEY, driverKey: "other" }))!;
+      await setInstanceDefault(null);
+      await db.update(instanceSettings).set({ experimental: { enableManagedSandboxOnly: true } });
+      invalidateInstanceSettingsCache();
+
+      vi.stubEnv(MANAGED_CONFIG_ENV_KEY, JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "2026.1106.0",
+        features: { enableManagedSandboxOnly: true },
+        plugins: { autoInstall: ["remote-host"] },
+        environments: [
+          { ...remoteHostEntry, name: "Paperclip Sandbox", driverKey: "other", instanceDefault: false },
+          { ...remoteHostEntry, name: "Paperclip Computer", driverKey: "tasks", instanceDefault: true },
+        ],
+      }));
+      try {
+        // Reconciliation slot lookup stays strictly on driver="sandbox".
+        expect((await environmentService(db).findManagedSandboxEnvironment(companyId))?.id).toBe(legacySandboxId);
+
+        // Listed environments project managedInstanceDefault / managedDeclarationOrder so the UI
+        // fallback resolver selects the exact same environment as server runtime dispatch.
+        const listed = await environmentService(db).list(companyId);
+        expect(listed.find((env) => env.id === computer.id)?.metadata).toMatchObject({
+          managedInstanceDefault: true,
+          managedDeclarationOrder: 1,
+        });
+        expect(listed.find((env) => env.id === pluginSandbox.id)?.metadata).toMatchObject({
+          managedDeclarationOrder: 0,
+        });
+
+        // Managed execution/test fallback prefers declared instanceDefault plugin environment over legacy sandbox.
+        const testSvc = agentEnvironmentTestService(db, workerManager as never);
+        expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(computer.id);
+        expect((await resolveAgentRunnerTargetForCompany(db, companyId)).driver).toBe("plugin");
+
+        // A declared non-default `(Legacy)` plugin entry does not beat a non-legacy active plugin candidate.
+        const { selectManagedExecutionEnvironment } = await import("../services/managed-plugin-environments.js");
+        expect(
+          selectManagedExecutionEnvironment(
+            [
+              {
+                id: "legacy-declared",
+                name: "Paperclip Sandbox (Legacy)",
+                driver: "plugin",
+                status: "active",
+                config: { pluginKey: PLUGIN_KEY, driverKey: "legacy-tasks" },
+                metadata: { managedByPaperclip: true, managedPluginEnvironment: `${PLUGIN_KEY}:legacy-tasks` },
+              },
+              {
+                id: "modern-plugin",
+                name: "Paperclip Sandbox",
+                driver: "plugin",
+                status: "active",
+                config: { pluginKey: PLUGIN_KEY, driverKey: "unikraft-tasks" },
+                metadata: { managedByPaperclip: true, managedPluginEnvironment: `${PLUGIN_KEY}:unikraft-tasks` },
+              },
+            ],
+            {
+              pluginSpecs: [
+                { pluginKey: PLUGIN_KEY, driverKey: "legacy-tasks", instanceDefault: false },
+                { pluginKey: PLUGIN_KEY, driverKey: "unikraft-tasks", instanceDefault: false },
+              ],
+            },
+          )?.id,
+        ).toBe("modern-plugin");
+
+        // When the declared instanceDefault row is archived, fallback picks the remaining active managed plugin environment before legacy sandbox.
+        await db.update(environments).set({ status: "archived" }).where(eq(environments.id, computer.id));
+        expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(pluginSandbox.id);
+
+        // When all managed plugin rows are archived, fallback drops cleanly to the active managed sandbox row.
+        await db.update(environments).set({ status: "archived" }).where(eq(environments.id, pluginSandbox.id));
+        expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(legacySandboxId);
+      } finally {
+        vi.unstubAllEnvs();
+        invalidateInstanceSettingsCache();
+      }
     });
   });
 });

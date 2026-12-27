@@ -65,6 +65,7 @@ export interface ManagedInstanceConfig {
     readonly autoInstall: readonly string[];
     readonly workerEnv?: Readonly<Record<string, readonly string[]>>;
     readonly enabledCompanies?: Readonly<Record<string, readonly string[]>>;
+    readonly uninstall?: readonly string[];
   };
   /**
    * The sandbox entry of the `environments` section: zero or one, since it
@@ -74,6 +75,8 @@ export interface ManagedInstanceConfig {
   environments: readonly ManagedEnvironmentSpec[];
   /** The `driver: "plugin"` entries of the `environments` section (empty when none are declared). */
   pluginEnvironments: readonly ManagedPluginEnvironmentSpec[];
+  /** Optional operator-configured list of experimental feature keys exposed in the UI. */
+  visibleExperimentalSettings?: readonly string[];
 }
 
 /**
@@ -95,7 +98,12 @@ export const MANAGED_ENVIRONMENT_DRIVERS = ["sandbox", "plugin"] as const;
  *   including `instanceDefault`.
  */
 export const MANAGED_CONFIG_CAPABILITIES_SCHEMA_VERSION = 1;
-export const MANAGED_CONFIG_CAPABILITIES = ["pluginEnvironments"] as const;
+export const MANAGED_CONFIG_CAPABILITIES = [
+  "pluginEnvironments",
+  "pluginEnvironmentRunnerLifecycleMode",
+  "pluginUninstall",
+  "visibleExperimentalSettings",
+] as const;
 export type ManagedConfigCapability = (typeof MANAGED_CONFIG_CAPABILITIES)[number];
 
 function supportsCapability(capability: ManagedConfigCapability): boolean {
@@ -126,6 +134,7 @@ export interface ManagedPluginEnvironmentSpec {
   driverKey: string;
   /** Driver config, validated by the plugin at ensure time; never carries secrets. */
   driverConfig: Readonly<Record<string, unknown>>;
+  runnerLifecycleMode?: "warm" | "per_turn";
   /**
    * Fill the instance default with this environment when the default is
    * unset (or names the local environment or a deleted one), before the
@@ -230,6 +239,7 @@ const PLUGIN_ENTRY_KEYS = [
   "pluginKey",
   "driverKey",
   "driverConfig",
+  "runnerLifecycleMode",
   "instanceDefault",
 ] as const;
 /** Same rule as the plugin environment config schema in `environment-config.ts`. */
@@ -367,6 +377,10 @@ function parseManagedEnvironmentsSection(
     }
     pluginDrivers.add(pair);
     const driverConfig = readSecretFreeObject(entry.driverConfig, `${at}.driverConfig`);
+    const runnerLifecycleMode = entry.runnerLifecycleMode;
+    if (runnerLifecycleMode !== undefined && runnerLifecycleMode !== "warm" && runnerLifecycleMode !== "per_turn") {
+      fail(`"${at}.runnerLifecycleMode" must be "warm" or "per_turn"`);
+    }
     if (entry.instanceDefault !== undefined && typeof entry.instanceDefault !== "boolean") {
       fail(`"${at}.instanceDefault" must be a boolean when present (got ${describeJsonValue(entry.instanceDefault)})`);
     }
@@ -387,6 +401,7 @@ function parseManagedEnvironmentsSection(
         pluginKey,
         driverKey,
         driverConfig: Object.freeze(driverConfig),
+        ...(runnerLifecycleMode ? { runnerLifecycleMode } : {}),
         instanceDefault,
       }) as ManagedPluginEnvironmentSpec,
     );
@@ -419,10 +434,18 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     fail(`must be a JSON object (got ${describeJsonValue(doc)})`);
   }
 
-  const allowedTopLevelKeys = new Set(["v", "mode", "catalogVersion", "features", "plugins", "environments"]);
+  const allowedTopLevelKeys = new Set([
+    "v",
+    "mode",
+    "catalogVersion",
+    "features",
+    "plugins",
+    "environments",
+    ...(supportsCapability("visibleExperimentalSettings") ? ["visibleExperimentalSettings"] : []),
+  ]);
   for (const key of Object.keys(doc)) {
     if (!allowedTopLevelKeys.has(key)) {
-      fail(`has unknown top-level key "${key}" (allowed: v, mode, catalogVersion, features, plugins, environments)`);
+      fail(`has unknown top-level key "${key}" (allowed: ${[...allowedTopLevelKeys].join(", ")})`);
     }
   }
 
@@ -452,9 +475,18 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
   if (!isPlainObject(doc.features)) {
     fail(`"features" must be an object mapping feature key → boolean (got ${describeJsonValue(doc.features)})`);
   }
+  const retiredManagedKeys = new Set([
+    "enablePipelines",
+    "enableCases",
+    "enableSmokeLab",
+    "enableGitHubReviewBots",
+    "enableMemoryConnectors",
+    "enableDreamdataConnector",
+    "enableSummaries",
+  ]);
   const knownKeys = managedFeatureKeySet();
   for (const [key, value] of Object.entries(doc.features)) {
-    if (key === "enablePipelines" && typeof value === "boolean") continue;
+    if (retiredManagedKeys.has(key) && typeof value === "boolean") continue;
     if (!knownKeys.has(key)) {
       fail(
         `"features" has unknown feature key "${key}"; known keys are the boolean flags of instanceExperimentalSettingsSchema`,
@@ -486,8 +518,9 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     fail(`"plugins" must be an object (got ${describeJsonValue(doc.plugins)})`);
   }
   for (const key of Object.keys(doc.plugins)) {
-    if (key !== "autoInstall" && key !== "workerEnv" && key !== "enabledCompanies") {
-      fail(`"plugins" has unknown key "${key}" (allowed: autoInstall, workerEnv, enabledCompanies)`);
+    const allowed = ["autoInstall", "workerEnv", "enabledCompanies", ...(supportsCapability("pluginUninstall") ? ["uninstall"] : [])];
+    if (!allowed.includes(key)) {
+      fail(`"plugins" has unknown key "${key}" (allowed: ${allowed.join(", ")})`);
     }
   }
   const rawAutoInstall = doc.plugins.autoInstall;
@@ -566,6 +599,26 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     }
   }
 
+  let uninstall: string[] | undefined;
+  if (doc.plugins.uninstall !== undefined) {
+    if (!Array.isArray(doc.plugins.uninstall)) {
+      fail(`"plugins.uninstall" must be an array of plugin keys (got ${describeJsonValue(doc.plugins.uninstall)})`);
+    }
+    uninstall = [];
+    for (const entry of doc.plugins.uninstall) {
+      if (typeof entry !== "string" || entry.length === 0 || entry.trim() !== entry) {
+        fail(`"plugins.uninstall" entries must be non-empty strings without surrounding whitespace (got ${describeJsonValue(entry)})`);
+      }
+      if (uninstall.includes(entry)) {
+        fail(`"plugins.uninstall" has duplicate entry "${entry}"`);
+      }
+      if (autoInstall.includes(entry)) {
+        fail(`"plugins.uninstall" entry "${entry}" is also in "plugins.autoInstall"; a plugin is either provisioned or uninstalled`);
+      }
+      uninstall.push(entry);
+    }
+  }
+
   // `environments` is OPTIONAL, unlike `features` and `plugins`: documents
   // delivered before the section existed must keep booting newer builds (a
   // fleet image roll cannot be lockstepped with a config re-delivery), and
@@ -577,6 +630,23 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
     autoInstall,
   );
 
+  let visibleExperimentalSettings: string[] | undefined;
+  if (doc.visibleExperimentalSettings !== undefined) {
+    if (!Array.isArray(doc.visibleExperimentalSettings)) {
+      fail(`"visibleExperimentalSettings" must be an array of feature keys (got ${describeJsonValue(doc.visibleExperimentalSettings)})`);
+    }
+    visibleExperimentalSettings = [];
+    for (const entry of doc.visibleExperimentalSettings) {
+      if (typeof entry !== "string" || entry.length === 0 || entry.trim() !== entry) {
+        fail(`"visibleExperimentalSettings" entries must be non-empty strings without surrounding whitespace (got ${describeJsonValue(entry)})`);
+      }
+      if (visibleExperimentalSettings.includes(entry)) {
+        fail(`"visibleExperimentalSettings" has duplicate entry "${entry}"`);
+      }
+      visibleExperimentalSettings.push(entry);
+    }
+  }
+
   return Object.freeze({
     v: SUPPORTED_MANAGED_CONFIG_VERSION,
     mode: "cloud",
@@ -586,9 +656,13 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
       autoInstall: Object.freeze(autoInstall),
       ...(workerEnv ? { workerEnv: Object.freeze(workerEnv) } : {}),
       ...(enabledCompanies ? { enabledCompanies: Object.freeze(enabledCompanies) } : {}),
+      ...(uninstall ? { uninstall: Object.freeze(uninstall) } : {}),
     }),
     environments: Object.freeze(environmentSpecs),
     pluginEnvironments: Object.freeze(pluginEnvironmentSpecs),
+    ...(visibleExperimentalSettings !== undefined
+      ? { visibleExperimentalSettings: Object.freeze(visibleExperimentalSettings) }
+      : {}),
   }) as ManagedInstanceConfig;
 }
 

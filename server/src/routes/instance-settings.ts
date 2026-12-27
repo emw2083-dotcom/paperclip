@@ -1,9 +1,10 @@
 import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
-import { verifiedIdleCapabilities } from "../middleware/cloud-control.js";
+import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
-import { Router, type Request } from "express";
+import { Router, type Request, type RequestHandler } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import {
+  type InstanceExperimentalSettingsWithManaged,
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
@@ -16,7 +17,7 @@ import {
   getCloudStackContext,
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
-import { getHiddenSettings } from "../services/settings-visibility.js";
+import { getHiddenSettings, hasExperimentalFeatureGrant } from "../services/settings-visibility.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -32,7 +33,7 @@ import {
 } from "../services/index.js";
 import { environmentService } from "../services/environments.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { assertBoardOrgAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -90,13 +91,17 @@ function publishActivitiesBestEffort(publications: ActivityPublication[], action
 }
 
 function assertCanManageInstanceSettings(req: Request) {
-  if (req.actor.type !== "board") {
-    throw forbidden("Board access required");
-  }
+  assertBoard(req);
   if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
     return;
   }
   throw forbidden("Instance admin access required");
+}
+
+function experimentalForViewer(req: Request, settings: InstanceExperimentalSettingsWithManaged) {
+  if (hasExperimentalFeatureGrant(req.actor, "enableThreeColumnDecisionInbox")) return { ...settings, canUseThreeColumnDecisionInbox: true };
+  if (!settings.enableThreeColumnDecisionInbox) return settings;
+  return { ...settings, enableThreeColumnDecisionInbox: false };
 }
 
 function assertCanManageExperimentalSettings(req: Request) {
@@ -149,7 +154,9 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.get());
+    const settings = await svc.get();
+    res.set("Cache-Control", "private, no-store");
+    res.json({ ...settings, experimental: experimentalForViewer(req, settings.experimental) });
   });
 
   router.patch(
@@ -193,7 +200,7 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
-      res.json(updated);
+      res.json({ ...updated, experimental: experimentalForViewer(req, updated.experimental) });
     },
   );
 
@@ -261,7 +268,8 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings/experimental", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.getExperimental());
+    res.set("Cache-Control", "private, no-store");
+    res.json(experimentalForViewer(req, await svc.getExperimental()));
   });
 
   router.patch(
@@ -269,6 +277,9 @@ export function instanceSettingsRoutes(
     validate(patchInstanceExperimentalSettingsSchema),
     async (req, res) => {
       assertCanManageExperimentalSettings(req);
+      if ("enableThreeColumnDecisionInbox" in req.body && !hasExperimentalFeatureGrant(req.actor, "enableThreeColumnDecisionInbox")) {
+        throw forbidden("This account does not have access to the 3-column decision inbox.");
+      }
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();
@@ -276,7 +287,9 @@ export function instanceSettingsRoutes(
         req.body,
         () => svc.getExperimental(),
         (field) =>
-          hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`),
+          field !== "enableEnvironments"
+          && field !== "enableNativeRunner"
+          && (hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`)),
       );
       const updated = await svc.updateExperimental(req.body);
       const actor = getActorInfo(req);
@@ -300,11 +313,11 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
-      res.json(updated.experimental);
+      res.json(experimentalForViewer(req, updated.experimental));
     },
   );
 
-  router.get("/instance/task-drain", async (req, res) => {
+  const readTaskDrainStatus: RequestHandler = async (req, res) => {
     assertBoardOrgAccess(req);
     if (req.query.upgradeReadiness === "1") {
       // This covers all companies and must not expose instance-wide work to a member.
@@ -350,6 +363,13 @@ export function instanceSettingsRoutes(
       return;
     }
     res.json(heartbeat.getTaskDrainStatus());
+  };
+  router.get("/instance/task-drain", readTaskDrainStatus);
+  router.post("/instance/task-drain/status", async (req, res, next) => {
+    if (req.actor.source !== "cloud_control" || verifiedCloudControlClaims(req)?.action !== "task-drain:read-body") {
+      throw forbidden("Cloud body-bound read authority is required");
+    }
+    await readTaskDrainStatus(req, res, next);
   });
 
   router.post(

@@ -1,295 +1,676 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, AttentionFeed, AttentionItem } from "@paperclipai/shared";
-import { buildPinnedNavigationItems, CoordinatorSidebar } from "./CoordinatorSidebar";
-import { TooltipProvider } from "./ui/tooltip";
-import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
+import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
+import type { RecentTaskEntry } from "@/lib/recent-tasks";
+import { CoordinatorSidebar } from "./CoordinatorSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-const fixture = vi.hoisted(() => ({ attention: vi.fn(), summary: vi.fn(), openNewIssue: vi.fn(), pathname: "/COO/issues", collapsed: false, userId: "reviewer", chats: [] as Array<{ isUnreadForMe: boolean }>,
-  recentTasks: [] as Array<Record<string, unknown>>, projects: [] as Array<Record<string, unknown>>, projectTasks: vi.fn(), enableCases: false, agents: [] as Agent[] }));
-vi.mock("@/hooks/useAgentChatNavigation", () => ({ useAgentChatNavigation: () => ({
-  companyId: "company", userId: fixture.userId, agents: { data: fixture.agents }, chats: { data: fixture.chats }, session: { isSuccess: true },
-}) }));
-vi.mock("@/hooks/useRecentTasks", () => ({ useRecentTasks: () => ({ entries: fixture.recentTasks }) }));
-vi.mock("@/api/issues", () => ({ issuesApi: { listCompact: fixture.projectTasks } }));
-vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: fixture.openNewIssue }) }));
-vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ collapsed: fixture.collapsed, peeking: false, isMobile: false, setSidebarOpen: vi.fn() }) }));
-vi.mock("@/api/attention", () => ({ attentionApi: { list: fixture.attention, summary: fixture.summary } }));
-vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: async () => ({ enableCases: fixture.enableCases }) } }));
-vi.mock("@/api/projects", () => ({ projectsApi: { list: async () => fixture.projects } }));
-vi.mock("./SidebarCompanyMenu", () => ({ SidebarCompanyMenu: () => null }));
-vi.mock("@/lib/router", () => ({
-  useLocation: () => ({ pathname: fixture.pathname, search: "" }),
-  Link: ({ to, children, ...props }: { to: string; children: ReactNode }) => <a href={to} {...props}>{children}</a>,
-  NavLink: ({ to, children, className, state: _state, end: _end, ...props }: {
-    to: string; children: ReactNode; className?: string | ((state: { isActive: boolean }) => string); state?: unknown; end?: boolean;
-  }) => <a href={to} className={typeof className === "function" ? className({ isActive: false }) : className} {...props}>{children}</a>,
+
+const COMPANY_ID = "company-1";
+const USER_ID = "user-1";
+let seededPins: string[] | null = null;
+function seedPins(pins: string[]) { seededPins = pins; }
+
+const mockAgents: Agent[] = [
+  {
+    id: "agent-codie",
+    companyId: COMPANY_ID,
+    name: "Codie",
+    urlKey: "codie",
+    role: "engineer",
+    title: "Engineer",
+    icon: null,
+    status: "idle",
+    reportsTo: null,
+    capabilities: null,
+    adapterType: "claude_local",
+    adapterConfig: {},
+    runtimeConfig: {},
+    budgetMonthlyCents: 0,
+    spentMonthlyCents: 0,
+    pauseReason: null,
+    pausedAt: null,
+    permissions: { canCreateAgents: false },
+    lastHeartbeatAt: null,
+    metadata: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(1_000),
+  },
+  {
+    id: "agent-mayer",
+    companyId: COMPANY_ID,
+    name: "Mayer",
+    urlKey: "mayer",
+    role: "general",
+    title: "Chief of Staff",
+    icon: null,
+    status: "idle",
+    reportsTo: null,
+    capabilities: null,
+    adapterType: "claude_local",
+    adapterConfig: {},
+    runtimeConfig: {},
+    budgetMonthlyCents: 0,
+    spentMonthlyCents: 0,
+    pauseReason: null,
+    pausedAt: null,
+    permissions: { canCreateAgents: false },
+    lastHeartbeatAt: null,
+    metadata: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(1_000),
+  },
+  {
+    id: "agent-speko",
+    companyId: COMPANY_ID,
+    name: "Speko",
+    urlKey: "speko",
+    role: "engineer",
+    title: "Engineer",
+    icon: null,
+    status: "idle",
+    reportsTo: null,
+    capabilities: null,
+    adapterType: "claude_local",
+    adapterConfig: {},
+    runtimeConfig: {},
+    budgetMonthlyCents: 0,
+    spentMonthlyCents: 0,
+    pauseReason: null,
+    pausedAt: null,
+    permissions: { canCreateAgents: false },
+    lastHeartbeatAt: null,
+    metadata: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(1_000),
+  },
+];
+
+const mockChats = [
+  { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
+  { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
+  { id: "chat-speko", conversationAgentId: "agent-speko", updatedAt: new Date(3_000), isUnreadForMe: false },
+] as unknown as Issue[];
+
+const TASK_PINNED_ID = "11111111-1111-4111-8111-111111111111";
+const TASK_UNPINNED_ID = "22222222-2222-4222-8222-222222222222";
+
+const mockRecentTasks: RecentTaskEntry[] = [
+  {
+    id: TASK_PINNED_ID,
+    companyId: COMPANY_ID,
+    title: "Set up hourly pull request follow-ups",
+    identifier: "PAP-101",
+    status: "in_progress",
+    recordedAt: 6_000,
+  },
+  {
+    id: TASK_UNPINNED_ID,
+    companyId: COMPANY_ID,
+    title: "Investigate and fix failed tests",
+    identifier: "PAP-102",
+    status: "done",
+    recordedAt: 2_000,
+  },
+];
+
+const mockTaskSummaries: IssueSummary[] = mockRecentTasks.map((task) => ({
+  id: task.id,
+  companyId: task.companyId,
+  identifier: task.identifier,
+  title: task.title,
+  status: task.status,
+  priority: "medium",
+  projectId: null,
+  assigneeAgentId: null,
+  assigneeUserId: null,
+  updatedAt: new Date(task.recordedAt),
+  isUnreadForMe: false,
+  isParticipantForMe: true,
+  isRecentEligibleForMe: true,
+  isArchivedForMe: false,
+})) as unknown as IssueSummary[];
+
+const mockProjects: Project[] = [
+  {
+    id: "proj-alpha",
+    companyId: COMPANY_ID,
+    urlKey: "alpha",
+    goalId: null,
+    goalIds: [],
+    goals: [],
+    name: "Alpha Project",
+    description: null,
+    status: "in_progress",
+    leadAgentId: null,
+    targetDate: null,
+    color: "var(--chart-1)",
+    icon: "rocket",
+    env: null,
+    pauseReason: null,
+    pausedAt: null,
+    executionWorkspacePolicy: null,
+    codebase: {
+      workspaceId: null,
+      repoUrl: null,
+      repoRef: null,
+      defaultRef: null,
+      repoName: null,
+      localFolder: null,
+      managedFolder: "",
+      effectiveLocalFolder: "",
+      origin: "managed_checkout",
+    },
+    workspaces: [],
+    primaryWorkspace: null,
+    archivedAt: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(4_500),
+  },
+  {
+    id: "proj-beta",
+    companyId: COMPANY_ID,
+    urlKey: "beta",
+    goalId: null,
+    goalIds: [],
+    goals: [],
+    name: "Beta Project",
+    description: null,
+    status: "in_progress",
+    leadAgentId: null,
+    targetDate: null,
+    color: null,
+    icon: null,
+    env: null,
+    pauseReason: null,
+    pausedAt: null,
+    executionWorkspacePolicy: null,
+    codebase: {
+      workspaceId: null,
+      repoUrl: null,
+      repoRef: null,
+      defaultRef: null,
+      repoName: null,
+      localFolder: null,
+      managedFolder: "",
+      effectiveLocalFolder: "",
+      origin: "managed_checkout",
+    },
+    workspaces: [],
+    primaryWorkspace: null,
+    archivedAt: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(4_000),
+  },
+];
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: COMPANY_ID,
+    selectedCompany: { id: COMPANY_ID, issuePrefix: "PAP", name: "Paperclip" },
+  }),
 }));
 
-const pending = (id: string) => ({ id, sourceKind: "issue_thread_interaction", subject: { id, kind: "interaction", status: "pending" },
-  createdAt: "2026-10-20T12:00:00Z", activityAt: "2026-10-20T12:00:00Z" }) as AttentionItem;
-function feed(items: AttentionItem[]): AttentionFeed {
-  return { companyId: "company", generatedAt: "2026-10-27T12:00:00Z", totalCount: items.length, deskBadgeCount: 0,
-    nextCursor: null, countsBySourceKind: {} as AttentionFeed["countsBySourceKind"], items };
-}
+const mockUpdatePinnedNavigation = vi.fn((_companyId: string, data: { pins: string[] }) =>
+  Promise.resolve({ pins: data.pins, updatedAt: null }));
+vi.mock("@/api/sidebarPreferences", () => ({
+  sidebarPreferencesApi: {
+    getPinnedNavigation: () => Promise.resolve({ pins: seededPins, updatedAt: null }),
+    updatePinnedNavigation: (companyId: string, data: { pins: string[] }) => mockUpdatePinnedNavigation(companyId, data),
+  },
+}));
 
-function summary(items: AttentionItem[]) {
-  const { items: _items, nextCursor: _cursor, ...counts } = feed(items);
-  return counts;
-}
+const mockOpenNewIssue = vi.fn();
+const mockOpenNewProject = vi.fn();
 
-let root: Root, container: HTMLDivElement, client: QueryClient;
-beforeEach(() => {
-  vi.clearAllMocks(); localStorage.clear(); fixture.collapsed = false; fixture.userId = "reviewer"; fixture.pathname = "/COO/issues";
-  fixture.chats = []; fixture.recentTasks = []; fixture.projects = []; fixture.enableCases = false; fixture.agents = [];
-  fixture.summary.mockResolvedValue(summary([pending("question"), pending("review")]));
-  container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-});
+vi.mock("@/context/DialogContext", () => ({
+  useDialogActions: () => ({ openNewIssue: mockOpenNewIssue, openNewProject: mockOpenNewProject }),
+}));
 
-describe("Coordinator task creation", () => {
-  it("keeps every recent entry below the section header instead of truncating at twelve", async () => {
-    fixture.recentTasks = Array.from({ length: 20 }, (_, index) => ({
-      id: `task-${index}`, companyId: "company", identifier: `TASK-${index}`, title: `Recent task ${index}`, status: "todo", recordedAt: index,
-    }));
-    await renderSidebar();
-    const region = container.querySelector('[role="region"][aria-label="Recents"]')!;
-    expect(region.querySelectorAll("a")).toHaveLength(20);
-    expect(region.textContent).not.toContain("Recents");
-    expect(region.querySelector('a[href="/issues/TASK-0"]')).not.toBeNull();
-  });
-  it.each([false, true])("opens global search from the organization header when collapsed is %s", async collapsed => {
-    fixture.collapsed = collapsed;
-    await renderSidebar();
-    const listener = vi.fn();
-    document.addEventListener("keydown", listener);
-    try {
-      const button = container.querySelector<HTMLButtonElement>('.design-sidebar-brand button[aria-label="Global search"]');
-      expect(button).not.toBeNull();
-      await act(async () => button!.click());
-      expect(listener).toHaveBeenCalledWith(expect.objectContaining({ key: "k", metaKey: true }));
-    } finally { document.removeEventListener("keydown", listener); }
-  });
-  it.each([false, true])("opens the task form from New task above Chat when collapsed is %s", async (collapsed) => {
-    fixture.collapsed = collapsed;
-    await renderSidebar();
-    const button = container.querySelector<HTMLButtonElement>('button[aria-label="New task"]');
-    const chat = container.querySelector('a[href="/chats"]');
-    expect(button).not.toBeNull();
-    expect(chat).not.toBeNull();
-    expect(button!.compareDocumentPosition(chat!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
-    expect(fixture.openNewIssue).not.toHaveBeenCalled();
-    await act(async () => button!.click());
-    expect(fixture.openNewIssue).toHaveBeenCalledOnce();
-  });
-});
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
+}));
 
-describe("Coordinator pinned pages", () => {
-  it("builds hundreds of agent pins with input reads proportional to list size", () => {
-    const agents = Array.from({ length: 500 }, (_, index) => ({ id: `agent-${index}`, companyId: "company", name: `Agent ${index}`, urlKey: `agent-${index}` } as Agent));
-    const pins = agents.map(agent => `agent-chat:company:${agent.id}`).reverse();
-    let reads = 0;
-    function bounded<T>(items: T[]) {
-      return new Proxy(items, { get(target, property, receiver) {
-        if (typeof property === "string" && /^\d+$/.test(property) && ++reads > 4 * agents.length) throw new Error("Pin construction scans growing lists repeatedly");
-        return Reflect.get(target, property, receiver);
-      } });
-    }
-    const items = buildPinnedNavigationItems(bounded(pins), bounded(agents), []);
-    expect(items.map(item => item.key)).toEqual(pins);
-    expect(reads).toBeLessThanOrEqual(4 * agents.length);
-    expect(items[0].to).toBe("/chats/agent-499");
+let mockSessionIsSuccess = true;
+let mockHasMoreRecents = false;
+const mockLoadMoreRecents = vi.fn();
+const mockUseRecentTasksCalls: Array<{ companyId: string | null | undefined; userId: string | null | undefined }> = [];
+
+vi.mock("@/hooks/useAgentChatNavigation", () => ({
+  useAgentChatNavigation: () => ({
+    companyId: COMPANY_ID,
+    userId: mockSessionIsSuccess ? USER_ID : null,
+    agents: { data: mockAgents },
+    chats: { data: mockChats },
+    session: { isSuccess: mockSessionIsSuccess },
+  }),
+}));
+
+vi.mock("@/hooks/useCoordinatorAttentionCount", () => ({
+  useCoordinatorAttentionCount: () => 0,
+}));
+
+vi.mock("@/hooks/useInboxMineIssues", () => ({
+  useInboxMinePrefetchHandlers: () => ({}),
+}));
+
+vi.mock("@/hooks/useResponsibilitiesEnabled", () => ({
+  useResponsibilitiesEnabled: () => ({ enabled: false }),
+}));
+
+vi.mock("@/hooks/useRecentTasks", () => ({
+  useRecentTasks: ({
+    companyId,
+    userId,
+    pinnedTaskIds = [],
+  }: {
+    companyId: string | null | undefined;
+    userId: string | null | undefined;
+    pinnedTaskIds?: readonly string[];
+  }) => {
+    mockUseRecentTasksCalls.push({ companyId, userId });
+    return {
+      entries: mockRecentTasks,
+      hasMore: mockHasMoreRecents,
+      loadMore: mockLoadMoreRecents,
+      pinnedTasks: mockTaskSummaries.filter((task) => pinnedTaskIds.includes(task.id)),
+      storageKey: `recent:${COMPANY_ID}:${USER_ID}`,
+    };
+  },
+}));
+
+vi.mock("@/hooks/useRecentTaskOpenWarmup", () => ({
+  useRecentTaskOpenWarmup: () => {},
+}));
+
+vi.mock("@/hooks/useIssueNavigationPrefetch", () => ({
+  useIssueNavigationPrefetch: () => ({}),
+}));
+
+vi.mock("./SidebarCompanyMenu", () => ({
+  SidebarCompanyMenu: () => <div data-testid="company-menu">Paperclip</div>,
+}));
+
+describe("CoordinatorSidebar pinned and recents deduplication", () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    // Pins live in the query cache; render cache writes inside each synchronous act().
+    notifyManager.setScheduler((callback) => callback());
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    localStorage.clear();
+    seededPins = null;
+    mockHasMoreRecents = false;
   });
-  it("keeps mixed pins in stored order and prevents native link dragging", async () => {
-    fixture.agents = [{ id: "cto", companyId: "company", name: "CTO", urlKey: "cto", role: "cto", status: "idle" } as Agent];
-    const saved = ["agent-chat:company:cto", "agent-chat:another-company:hidden", "/artifacts", "/dashboard"];
-    localStorage.setItem("paperclip.coordinator.pinned-nav.v1:reviewer", JSON.stringify(saved));
-    await renderSidebar();
-    const links = [...container.querySelectorAll<HTMLAnchorElement>(".design-sidebar-pins a")];
-    expect(links.map(link => link.textContent)).toEqual(["CTO", "Artifacts", "Dashboard"]);
-    expect(JSON.parse(localStorage.getItem("paperclip.coordinator.pinned-nav.v1:reviewer")!)).toEqual(saved);
-    const nativeDrag = new Event("dragstart", { bubbles: true, cancelable: true });
-    act(() => links[1].dispatchEvent(nativeDrag));
-    expect(nativeDrag.defaultPrevented).toBe(true);
+
+  afterEach(() => {
+    act(() => {
+      root?.unmount();
+    });
+    root = null;
+    container.remove();
+    document.body.innerHTML = "";
+    localStorage.clear();
+    vi.clearAllMocks();
+    notifyManager.setScheduler(defaultScheduler);
   });
-  it.each([false, true])("keeps Cases reachable in More only when enabled (%s)", async enabled => {
-    fixture.enableCases = enabled;
-    await renderSidebar();
-    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!.click());
-    expect(document.querySelector('a[href="/cases"]') !== null).toBe(enabled);
-  });
-  it("announces unread chat totals in expanded and collapsed navigation", async () => {
-    fixture.chats = [{ isUnreadForMe: true }, { isUnreadForMe: false }, { isUnreadForMe: true }];
-    await renderSidebar();
-    expect(container.querySelector('a[href="/chats"] [aria-label="2 unread chats"]')).not.toBeNull();
-    fixture.collapsed = true;
-    await renderSidebar();
-    expect(container.querySelector('a[href="/chats"]')?.getAttribute("aria-label")).toBe("Chat, 2 unread chats");
-  });
-  const navigation = () => container.querySelector('nav[aria-label="Workspace navigation"]')!;
-  const pinnedPage = (to: string) => navigation().querySelector(`a[href="${to}"]`);
-  async function click(label: string) {
-    const button = document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
-    expect(button).not.toBeNull();
-    await act(async () => button!.click());
-    await flush();
+
+  function renderSidebar(
+    initialPath = "/PAP/issues",
+    experimentalSettings: Record<string, boolean> = { enableRecords: false },
+  ) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    queryClient.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), mockProjects);
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, experimentalSettings);
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
+    queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={[initialPath]}>
+              <Routes>
+                <Route path="/:companyPrefix/*" element={<CoordinatorSidebar />} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
   }
 
-  it.each([false, true])("restores and unpins pages in the Pinned section when collapsed is %s", async collapsed => {
-    fixture.collapsed = collapsed;
-    await renderSidebar();
-    expect(pinnedPage("/projects")).toBeNull();
-    await click("More workspace pages");
-    expect(document.activeElement).toBe(document.querySelector('[data-slot="popover-content"]'));
-    await click("Pin Projects");
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
-    expect(pinnedPage("/projects")?.textContent).toBe("Projects");
-    expect(navigation().querySelector('[aria-label="Pinned pages"]')).toBeNull();
-    if (!collapsed) expect(navigation().querySelector('[data-slot="sidebar-group-label"]')?.textContent).toBe("Pinned");
-    const more = navigation().querySelector('button[aria-label="More workspace pages"]')!;
-    expect(more.compareDocumentPosition(pinnedPage("/projects")!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await renderSidebar();
-    expect(pinnedPage("/projects")).not.toBeNull();
-    if (collapsed) await click("More workspace pages");
-    await click("Unpin Projects");
-    expect(pinnedPage("/projects")).toBeNull();
-  });
+  function recentsText() {
+    return container.querySelector('[role="region"][aria-label="Recents"]')?.textContent ?? "";
+  }
 
-  it("keeps pins personal and only renders known destinations", async () => {
-    localStorage.setItem("paperclip.coordinator.pinned-nav.v1:reviewer", JSON.stringify(["/routines", "/projects", "/unknown", "https://example.com"]));
-    await renderSidebar();
-    expect(Array.from(navigation().querySelectorAll("a")).map(link => link.getAttribute("href")))
-      .toEqual(["/chats", "/issues", "/decisions", "/routines", "/projects"]);
-    fixture.userId = "other-user";
-    await renderSidebar();
-    expect(pinnedPage("/projects")).toBeNull();
-    fixture.userId = "reviewer";
-    await renderSidebar();
-    expect(pinnedPage("/projects")?.textContent).toBe("Projects");
-  });
+  it("scrolls pinned shortcuts and Recents together, keeps primary destinations outside the viewport, and paginates at its end", () => {
+    mockHasMoreRecents = true;
+    seedPins([`agent-chat:${COMPANY_ID}:agent-codie`]);
+    renderSidebar("/PAP/decisions");
 
-  it("reflects pins changed in another browser tab", async () => {
-    await renderSidebar();
-    const key = "paperclip.coordinator.pinned-nav.v1:reviewer";
-    await act(async () => {
-      localStorage.setItem(key, JSON.stringify(["/agents/all"]));
-      window.dispatchEvent(new StorageEvent("storage", { key }));
+    const scroll = container.querySelector<HTMLDivElement>('[role="region"][aria-label="Sidebar shortcuts and recents"]')!;
+    expect(scroll).toBeTruthy();
+    const boundary = scroll.parentElement!;
+    const primaryLinks = ["/PAP/chats", "/PAP/issues", "/PAP/decisions"];
+    for (const href of primaryLinks) {
+      const link = container.querySelector(`a[href="${href}"]`)!;
+      expect(link).toBeTruthy();
+      expect(scroll.contains(link)).toBe(false);
+    }
+    expect(scroll.contains(container.querySelector('button[aria-label="Unpin Codie"]'))).toBe(true);
+    expect(scroll.contains(container.querySelector('button[aria-label="More workspace pages"]'))).toBe(true);
+    expect(scroll.contains(container.querySelector('[role="region"][aria-label="Recents"]'))).toBe(true);
+    expect(boundary.dataset.overflowTop).toBe("false");
+
+    Object.defineProperties(scroll, {
+      clientHeight: { configurable: true, value: 200 },
+      scrollHeight: { configurable: true, value: 900 },
     });
-    expect(pinnedPage("/agents/all")?.textContent).toBe("Agents");
-  });
-});
-afterEach(async () => { await act(async () => root.unmount()); client.clear(); container.remove(); });
-async function flush() { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); }
-async function renderSidebar() {
-  await act(async () => root.render(<QueryClientProvider client={client}><TooltipProvider><CoordinatorSidebar /></TooltipProvider></QueryClientProvider>));
-  await flush();
-}
-const decisionLink = () => container.querySelector('a[href="/decisions"]')!;
+    act(() => { scroll.scrollTop = 200; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    expect(boundary.dataset.overflowTop).toBe("true");
+    expect(mockLoadMoreRecents).not.toHaveBeenCalled();
 
-describe("Coordinator Inbox badge", () => {
-  it("counts every canonical outstanding decision even when none arrived today", async () => {
-    // Personal page filters and completed receipts are separate cache entries.
-    client.setQueryData([...coordinatorAttentionQueryKey("company"), { search: "no match" }], feed([]));
-    client.setQueryData([...queryKeys.attention("company"), "history", "recent"], { items: [{ id: "answered-question" }] });
-    await renderSidebar();
-    expect(fixture.attention).not.toHaveBeenCalled();
-    expect(client.getQueryData(coordinatorAttentionQueryKey("company"))).toBeUndefined();
-    expect(fixture.summary).toHaveBeenCalledWith("company");
-    expect(decisionLink().querySelector('[data-slot="badge"]')?.textContent).toBe("2");
+    act(() => { scroll.scrollTop = 670; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    expect(mockLoadMoreRecents).toHaveBeenCalledTimes(1);
+    act(() => { scroll.scrollTop = 0; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    expect(boundary.dataset.overflowTop).toBe("false");
+
+    act(() => { container.querySelector<HTMLButtonElement>('button[aria-label="Collapse Recents"]')!.click(); });
+    mockLoadMoreRecents.mockClear();
+    act(() => { scroll.scrollTop = 680; scroll.dispatchEvent(new Event("scroll", { bubbles: true })); });
+    expect(mockLoadMoreRecents).not.toHaveBeenCalled();
   });
 
-  it("updates after canonical attention refreshes and removes the badge once every decision is resolved", async () => {
-    await renderSidebar();
-    fixture.summary.mockResolvedValue(summary([pending("review")]));
-    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.attention("company") }); });
-    await flush();
-    expect(decisionLink().querySelector('[data-slot="badge"]')?.textContent).toBe("1");
-    fixture.summary.mockResolvedValue(summary([]));
-    client.setQueryData([...queryKeys.attention("company"), "history", "recent"], { items: [{ id: "answered-question" }, { id: "accepted-review" }] });
-    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.attention("company") }); });
-    await flush();
-    expect(decisionLink().querySelector('[data-slot="badge"]')).toBeNull();
-    expect(decisionLink().textContent).toBe("Inbox");
+  it("omits pinned agents, tasks, and projects from Recents and updates when pinning or unpinning", () => {
+    seedPins([
+        `agent-chat:${COMPANY_ID}:agent-codie`,
+        `agent-chat:${COMPANY_ID}:agent-mayer`,
+        `task:${COMPANY_ID}:${TASK_PINNED_ID}`,
+        `project:${COMPANY_ID}:proj-alpha`,
+      ],
+    );
+
+    renderSidebar("/PAP/projects/alpha");
+
+    expect(container.querySelector('button[aria-label="Unpin Codie"]')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Unpin Mayer"]')).toBeTruthy();
+    expect(
+      container.querySelector('button[aria-label="Unpin Set up hourly pull request follow-ups"]'),
+    ).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Unpin Alpha Project"]')).toBeTruthy();
+
+    const recentsBefore = recentsText();
+    expect(recentsBefore).not.toContain("Codie");
+    expect(recentsBefore).not.toContain("Mayer");
+    expect(recentsBefore).not.toContain("Set up hourly pull request follow-ups");
+    expect(recentsBefore).not.toContain("Alpha Project");
+    expect(recentsBefore).toContain("Speko");
+    expect(recentsBefore).toContain("Investigate and fix failed tests");
+
+    const unpinCodie = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Codie"]')!;
+    act(() => {
+      unpinCodie.click();
+    });
+    expect(recentsText()).toContain("Codie");
+
+    const pinSpeko = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Speko"]')!;
+    act(() => {
+      pinSpeko.click();
+    });
+    expect(container.querySelector('button[aria-label="Unpin Speko"]')).toBeTruthy();
+    expect(recentsText()).not.toContain("Speko");
   });
 
-  it("announces the full outstanding count when the sidebar is collapsed", async () => {
-    fixture.collapsed = true;
-    await renderSidebar();
-    expect(decisionLink().getAttribute("aria-label")).toBe("Inbox, 2 decisions");
-  });
-});
+  it("hides the Recents section when every recent item is pinned", () => {
+    seedPins([
+        `agent-chat:${COMPANY_ID}:agent-codie`,
+        `agent-chat:${COMPANY_ID}:agent-mayer`,
+        `agent-chat:${COMPANY_ID}:agent-speko`,
+        `task:${COMPANY_ID}:${TASK_PINNED_ID}`,
+        `task:${COMPANY_ID}:${TASK_UNPINNED_ID}`,
+      ],
+    );
 
+    renderSidebar("/PAP/issues");
 
-describe("Coordinator collection reads", () => {
-  it("does not replace a resolved count with an older summary that arrives later", async () => {
-    const key = coordinatorAttentionSummaryQueryKey("company");
-    client.setQueryDefaults(key, { staleTime: Infinity });
-    client.setQueryData(key, { ...summary([pending("old")]), generatedAt: "2026-10-27T12:00:00Z" }, { updatedAt: 20 });
-    client.setQueryData(coordinatorAttentionQueryKey("company"), { ...feed([]), generatedAt: "2026-10-27T12:01:00Z" }, { updatedAt: 10 });
-    await renderSidebar();
-    expect(decisionLink().querySelector('[data-slot="badge"]')).toBeNull();
+    expect(container.querySelector('[role="region"][aria-label="Recents"]')).toBeNull();
   });
 
-  it("keeps a newer resolved count when returning to a cached navigation summary", async () => {
-    const key = coordinatorAttentionSummaryQueryKey("company");
-    client.setQueryDefaults(key, { staleTime: Infinity });
-    client.setQueryData(key, summary([pending("old")]), { updatedAt: 1 });
-    client.setQueryData(coordinatorAttentionQueryKey("company"), feed([]), { updatedAt: 2 });
-    await renderSidebar();
-    expect(decisionLink().querySelector('[data-slot="badge"]')).toBeNull();
-    expect(fixture.summary).not.toHaveBeenCalled();
-    expect(fixture.attention).not.toHaveBeenCalled();
+  it("hides Databases from More and Pinned navigation when enableRecords is disabled", () => {
+    seedPins(["/records"]);
+
+    renderSidebar("/PAP/issues", { enableRecords: false });
+
+    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      moreButton.click();
+    });
+
+    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
   });
 
-  it("reuses the page-owned complete feed on Inbox without a second summary read", async () => {
-    fixture.pathname = "/COO/decisions";
-    client.setQueryData(coordinatorAttentionQueryKey("company"), feed([pending("review")]));
-    await renderSidebar();
-    expect(fixture.summary).not.toHaveBeenCalled();
-    expect(fixture.attention).not.toHaveBeenCalled();
-    expect(decisionLink().querySelector('[data-slot="badge"]')?.textContent).toBe("1");
-    await act(async () => client.setQueryData(coordinatorAttentionQueryKey("company"), feed([])));
-    await flush();
-    expect(decisionLink().querySelector('[data-slot="badge"]')).toBeNull();
-  });
-});
+  it("shows Databases under More by default and allows pinning when enableRecords is enabled", () => {
+    renderSidebar("/PAP/issues", { enableRecords: true });
 
-describe("Coordinator task status glyphs (BUG-07)", () => {
-  const covered = {
-    state: "covered", reason: "active_child", unresolvedBlockerCount: 1, coveredBlockerCount: 1,
-    attentionBlockerCount: 0, stalledBlockerCount: 0, sampleBlockerIdentifier: "ONB-3", sampleStalledBlockerIdentifier: null,
-  };
-  const glyph = (href: string) => container.querySelector<SVGElement>(`a[href="${href}"] svg[role="img"]`);
+    expect(container.querySelector('a[href="/PAP/records"]')).toBeNull();
 
-  it("shows a covered-blocked recent task with the same queued glyph and label as the task pane", async () => {
-    fixture.recentTasks = [{ id: "task-1", companyId: "company", identifier: "ONB-1", title: "Paperclip onboarding",
-      status: "blocked", displayStatus: "blocked", externalConversationState: null, blockerAttention: covered, recordedAt: 1 }];
-    await renderSidebar();
-    expect(glyph("/issues/ONB-1")?.style.color).toBe("var(--status-task-icon-in_queue)");
-    expect(glyph("/issues/ONB-1")?.getAttribute("aria-label")).toBe("Blocked · waiting on active sub-task ONB-3");
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      moreButton.click();
+    });
+
+    const moreDatabasesLink = document.body.querySelector<HTMLAnchorElement>('a[href="/PAP/records"]');
+    expect(moreDatabasesLink?.textContent).toContain("Databases");
+
+    const pinDatabases = document.body.querySelector<HTMLButtonElement>('button[aria-label="Pin Databases"]')!;
+    act(() => {
+      pinDatabases.click();
+    });
+
+    expect(container.querySelector('a[href="/PAP/records"]')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
+    const moreContent = document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]');
+    expect(moreContent?.querySelector('a[href="/PAP/records"]')).toBeNull();
+    expect(document.activeElement).toBe(moreContent?.querySelector('a[href="/PAP/agents/all"]'));
   });
 
-  it("shows project tasks with their full status presentation", async () => {
-    fixture.projects = [{ id: "project-1", companyId: "company", name: "Onboarding", urlKey: "onboarding" }];
-    fixture.projectTasks.mockResolvedValue([
-      { id: "task-1", identifier: "ONB-1", title: "Blocked parent", status: "blocked", displayStatus: "blocked", blockerAttention: covered },
-      { id: "task-3", identifier: "ONB-3", title: "Waiting review", status: "in_review", displayStatus: "in_review", externalConversationState: "waiting" },
+  it("omits pinned destinations from More, collapses empty separator groups, and restores items when unpinned", () => {
+    seedPins(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"],
+    );
+
+    renderSidebar("/PAP/issues", { enableRecords: true });
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      moreButton.click();
+    });
+
+    const moreContent = () =>
+      document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]')!;
+
+    expect(moreContent().querySelector('a[href="/PAP/routines"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/artifacts"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/agents/all"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/skills"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/apps"]')).toBeNull();
+
+    expect(moreContent().querySelector('a[href="/PAP/search"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/dashboard"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/projects"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/records"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/activity"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/settings"]')).toBeTruthy();
+
+    expect(moreContent().querySelectorAll('[role="separator"]')).toHaveLength(1);
+
+    const unpinSkills = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Skills"]')!;
+    act(() => {
+      unpinSkills.click();
+    });
+
+    expect(container.querySelector('a[href="/PAP/skills"]')).toBeNull();
+    expect(moreContent().querySelector('a[href="/PAP/skills"]')).toBeTruthy();
+    expect(moreContent().querySelectorAll('[role="separator"]')).toHaveLength(2);
+  });
+
+  it("closes and hides More when pinning the last destination from an open menu, moves focus to the pinned link, and restores More closed on unpin", () => {
+    seedPins([
+        "/search",
+        "/dashboard",
+        "/projects",
+        "/routines",
+        "/artifacts",
+        "/records",
+        "/agents/all",
+        "/skills",
+        "/apps",
+        "/activity",
+      ],
+    );
+
+    renderSidebar("/PAP/issues", { enableRecords: true });
+
+    const initialMoreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
+    act(() => {
+      initialMoreButton.click();
+    });
+
+    const pinSettings = document.body.querySelector<HTMLButtonElement>('button[aria-label="Pin Settings"]')!;
+    act(() => {
+      pinSettings.focus();
+      pinSettings.click();
+    });
+
+    expect(container.querySelector('button[aria-label="More workspace pages"]')).toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('a[href="/PAP/settings"]'));
+
+    const unpinSettings = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Settings"]')!;
+    act(() => {
+      unpinSettings.click();
+    });
+
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]');
+    expect(moreButton).toBeTruthy();
+    expect(document.body.querySelector('[aria-label="More workspace pages"][tabindex="-1"]')).toBeNull();
+
+    act(() => {
+      moreButton!.click();
+    });
+
+    const moreContent = document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]')!;
+    expect(moreContent.querySelectorAll("a")).toHaveLength(1);
+    expect(moreContent.querySelector('a[href="/PAP/settings"]')).toBeTruthy();
+    expect(moreContent.querySelectorAll('[role="separator"]')).toHaveLength(0);
+  });
+
+  it("renders pinned and recent projects as direct links to their tasks page with a backgroundless project-colored icon", () => {
+    seedPins([
+      `project:${COMPANY_ID}:proj-alpha`,
+      `project:${COMPANY_ID}:proj-beta`,
     ]);
-    fixture.pathname = "/COO/projects/onboarding";
-    await renderSidebar();
-    const expand = container.querySelector<HTMLButtonElement>('button[aria-label="Expand Onboarding"]');
-    expect(expand).not.toBeNull();
-    await act(async () => expand!.click());
-    await flush();
-    expect(fixture.projectTasks).toHaveBeenCalledWith("company", expect.objectContaining({ projectId: "project-1", projection: "rows" }));
-    expect(glyph("/issues/ONB-1")?.style.color).toBe("var(--status-task-icon-in_queue)");
-    expect(glyph("/issues/ONB-3")?.getAttribute("aria-label")).toBe("Idle");
+
+    renderSidebar("/PAP/issues");
+
+    const alphaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(alphaLink).toBeTruthy();
+    expect(alphaLink?.textContent).toContain("Alpha Project");
+    expect(
+      Array.from(container.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Alpha Project") || button.textContent?.includes("Beta Project"),
+      ),
+    ).toBeUndefined();
+
+    const alphaIconSlot = alphaLink!.querySelector<HTMLElement>('[data-slot="sidebar-nav-icon"]');
+    const alphaSvg = alphaIconSlot?.querySelector<SVGSVGElement>("svg.lucide-rocket");
+    expect(alphaSvg).toBeTruthy();
+    expect(alphaSvg?.parentElement).toBe(alphaIconSlot);
+    expect(alphaSvg?.style.color).toBe("var(--chart-1)");
+    expect(alphaSvg?.style.backgroundColor).toBe("");
+    expect(alphaIconSlot?.style.backgroundColor).toBe("");
+
+    const betaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/beta/issues"]');
+    expect(betaLink).toBeTruthy();
+    expect(betaLink?.textContent).toContain("Beta Project");
+    const betaSvg = betaLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-folder');
+    expect(betaSvg).toBeTruthy();
+    expect(betaSvg?.style.color).toBe("");
+    expect(betaSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("renders unpinned recent projects as direct links to their tasks page without expanding tasks in the sidebar", () => {
+    renderSidebar("/PAP/projects/alpha");
+
+    const recentsRegion = container.querySelector('[role="region"][aria-label="Recents"]')!;
+    const recentProjectLink = recentsRegion.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(recentProjectLink).toBeTruthy();
+    expect(recentProjectLink?.textContent).toContain("Alpha Project");
+    expect(recentsRegion.querySelector('button[aria-expanded]')).toBeNull();
+
+    const recentSvg = recentProjectLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-rocket');
+    expect(recentSvg).toBeTruthy();
+    expect(recentSvg?.style.color).toBe("var(--chart-1)");
+    expect(recentSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("shows a New project plus button on a pinned Projects destination that opens the new project dialog", () => {
+    seedPins(["/projects", "/routines", `project:${COMPANY_ID}:proj-alpha`]);
+
+    renderSidebar("/PAP/issues");
+
+    const projectsLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]');
+    expect(projectsLink).toBeTruthy();
+
+    const projectsRow = projectsLink!.closest(".design-sidebar-pinned-row");
+    expect(projectsRow).toBeTruthy();
+    expect(projectsRow?.getAttribute("data-has-quick-action")).toBe("true");
+
+    const newProjectButton = projectsRow!.querySelector<HTMLButtonElement>('button[aria-label="New project"]');
+    expect(newProjectButton).toBeTruthy();
+    expect(newProjectButton?.querySelector("svg.lucide-plus")).toBeTruthy();
+
+    act(() => {
+      newProjectButton!.click();
+    });
+    expect(mockOpenNewProject).toHaveBeenCalledTimes(1);
+
+    const routinesRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')?.closest(".design-sidebar-pinned-row");
+    expect(routinesRow?.querySelector('button[aria-label="New project"]')).toBeNull();
+    expect(routinesRow?.getAttribute("data-has-quick-action")).toBeNull();
+
+    const alphaProjectRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]')?.closest(".design-sidebar-pinned-row");
+    expect(alphaProjectRow?.querySelector('button[aria-label="New project"]')).toBeNull();
+  });
+
+  it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {
+    mockUseRecentTasksCalls.length = 0;
+    mockSessionIsSuccess = false;
+    try {
+      renderSidebar("/PAP/issues");
+      expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: null, userId: null });
+
+      act(() => {
+        root?.unmount();
+      });
+      root = null;
+      mockSessionIsSuccess = true;
+      renderSidebar("/PAP/issues");
+      expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: COMPANY_ID, userId: USER_ID });
+    } finally {
+      mockSessionIsSuccess = true;
+    }
   });
 });

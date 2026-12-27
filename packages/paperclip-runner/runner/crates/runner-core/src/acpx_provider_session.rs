@@ -1,4 +1,3 @@
-use crate::generated_acpx_profiles::acpx_release_profile;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -9,10 +8,15 @@ use crate::acpx_provider_state::{
     is_reserved_terminal_operation, AcpxProviderState, AcpxProviderStateEvent, PRP_BLOCK_TOOL_NAME,
     PRP_COMPLETION_TOOL_NAME,
 };
-use crate::acpx_sidecar_transport::{AcpxSidecarTransport, AcpxSidecarTransportConfig};
+use crate::acpx_sidecar_transport::{
+    AcpxSidecarTransport, AcpxSidecarTransportConfig, ObservationOutcome,
+    ACPX_SIDECAR_MAX_FRAME_BYTES,
+};
+use crate::acpx_tool_failure_feedback::{semantic_failure_feedback, GENERIC_SEMANTIC_FAILURE};
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
-    GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_STEERING_AGENTS,
 };
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::{
@@ -22,10 +26,19 @@ use crate::provider_bridge::{
 use crate::question_response::validate_question_response;
 use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS, SHORT_STABLE_ID_CHARS};
 
+#[path = "acpx_provider_generation.rs"]
+mod generation;
+#[path = "acpx_provider_turn.rs"]
+mod provider_turn;
+
 const MAX_ID_CHARS: usize = 240;
 const MAX_MODEL_CHARS: usize = 240;
 pub(crate) const MAX_SYSTEM_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_JSON_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+// A healthy sidecar confirms cancellation within about a second. The runner
+// serves controller commands one at a time, so this bound must stay well below
+// the controller's 15 s governed-wait drain and 10 s close grace.
+const ACPX_TURN_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -96,6 +109,7 @@ pub struct AcpxProviderSessionConfig {
     pub run_id: String,
     pub catalog_revision: u64,
     pub runtime_directory: PathBuf,
+    pub harness_state_directory: Option<PathBuf>,
     pub normalized_session_id: String,
     pub working_directory: PathBuf,
     pub permission_mode: AcpxPermissionMode,
@@ -115,9 +129,10 @@ pub struct AcpxProviderSessionConfig {
 impl AcpxProviderSessionConfig {
     pub fn validate(&self) -> Result<(), LocalRunnerError> {
         self.transport.validate()?;
-        let profile = acpx_release_profile(&self.agent).ok_or_else(|| {
-            LocalRunnerError::invalid("ACPX agent must name a known immutable profile")
-        })?;
+        let profile =
+            crate::acpx_candidate_admission::release_profile(&self.agent).ok_or_else(|| {
+                LocalRunnerError::invalid("ACPX agent must name a known immutable profile")
+            })?;
         if let Some(admission) = &self.candidate_admission {
             admission.validate_binding(
                 &self.agent,
@@ -182,7 +197,13 @@ impl AcpxProviderSessionConfig {
         for (path, label) in [
             (&self.runtime_directory, "runtime directory"),
             (&self.working_directory, "working directory"),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.harness_state_directory
+                .iter()
+                .map(|path| (path, "harness state directory")),
+        ) {
             if !path.is_absolute() {
                 return Err(LocalRunnerError::invalid(format!(
                     "ACPX {label} must be an existing absolute directory"
@@ -243,6 +264,27 @@ impl AcpxProviderSessionConfig {
                 ));
             }
         }
+        validate_session_open_frame_budget(&AcpxSessionOpenFrameParams {
+            runtime_directory: &self.runtime_directory,
+            harness_state_directory: self.harness_state_directory.as_deref(),
+            normalized_session_id: &self.normalized_session_id,
+            working_directory: &self.working_directory,
+            agent: &self.agent,
+            model: &self.model,
+            permission_mode: self.permission_mode,
+            permission_mode_pinned: self.permission_mode_pinned,
+            provider_policy: self.provider_policy.as_ref(),
+            system_instructions: &self.system_instructions,
+            runtime_context: &self.runtime_context,
+            tool_set: &self.tool_set,
+            expected_identity: self.expected_identity.as_ref(),
+            candidate_admission: self.candidate_admission.as_ref(),
+            claude_effort: self.claude_effort.as_deref(),
+            grok_effort: self.grok_effort.as_deref(),
+            grok_disable_web_search: self.grok_disable_web_search,
+            pi_thinking_level: self.pi_thinking_level,
+            mode: self.mode.as_deref(),
+        })?;
         Ok(())
     }
 }
@@ -329,7 +371,9 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if agent != "pi" && (controls.steering || controls.queued_follow_up) {
+    if (controls.steering && !GENERATED_ACPX_STEERING_AGENTS.contains(&agent))
+        || (controls.queued_follow_up && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent))
+    {
         return Err(LocalRunnerError::invalid(
             "ACPX profile cannot advertise these turn controls",
         ));
@@ -345,6 +389,7 @@ pub struct AcpxProviderSession {
     reserved_tool_bridge: ProviderToolBridge,
     identity: AcpxProviderSessionIdentity,
     turn_controls: AcpxTurnControlCapabilities,
+    initial_goal: Option<Value>,
     catalog_revision: u64,
     working_directory: PathBuf,
     closed: bool,
@@ -352,7 +397,19 @@ pub struct AcpxProviderSession {
     transport_terminated: bool,
     rejected_start_resumable: bool,
     runtime_retired: bool,
+    cancelled_turn_id: Option<String>,
     completed_turn_observed: bool,
+    quiet_turn_observed: bool,
+    continues_in_process: bool,
+    turn_start_replaced_provider: bool,
+    provider_turn_offer: Option<String>,
+    run_result_reported: Option<String>,
+    generation_has_run_turn: bool,
+    restarted_after_turn_from: Option<u32>,
+    prepared_generation: Option<String>,
+    /// Provider tool rejections held while the backend holds the outputs read
+    /// before them in memory: `(call_id, turn_id, message)`.
+    held_tool_rejections: Option<Vec<(String, String, String)>>,
 }
 
 pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
@@ -375,20 +432,44 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
             ))
 }
 
+pub(crate) enum LiveRequestSnapshot {
+    Requests(std::collections::BTreeMap<String, String>),
+    TurnChanged,
+    TimedOut(LocalRunnerError),
+}
+
 impl AcpxProviderSession {
     pub fn start(config: &AcpxProviderSessionConfig) -> Result<Self, LocalRunnerError> {
         config.validate()?;
+        let transport = AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        Self::start_with_transport(config, transport)
+    }
+
+    pub fn start_with_transport(
+        config: &AcpxProviderSessionConfig,
+        mut transport: AcpxSidecarTransport,
+    ) -> Result<Self, LocalRunnerError> {
+        if let Err(error) = config.validate() {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(error, cleanup));
+        }
         let mut tool_bridge = ProviderToolBridge::default();
-        tool_bridge
-            .prepare(config.tool_set.clone())
-            .map_err(|error| {
-                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
-            })?;
-        let reserved_tool_bridge = reserved_terminal_tool_bridge()?;
-        let mut transport =
-            AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        if let Err(error) = tool_bridge.prepare(config.tool_set.clone()) {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(
+                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}")),
+                cleanup,
+            ));
+        }
+        let reserved_tool_bridge = match reserved_terminal_tool_bridge() {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                let cleanup = transport.shutdown();
+                return Err(with_cleanup_error(error, cleanup));
+            }
+        };
         let bootstrap = bootstrap(&mut transport, config);
-        let (identity, state, turn_controls) = match bootstrap {
+        let (identity, state, turn_controls, initial_goal) = match bootstrap {
             Ok(value) => value,
             Err(error) => {
                 let cleanup = transport.shutdown();
@@ -403,6 +484,7 @@ impl AcpxProviderSession {
             reserved_tool_bridge,
             identity,
             turn_controls,
+            initial_goal,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             closed: false,
@@ -410,12 +492,30 @@ impl AcpxProviderSession {
             transport_terminated: false,
             rejected_start_resumable: false,
             runtime_retired: false,
+            cancelled_turn_id: None,
             completed_turn_observed: false,
+            quiet_turn_observed: false,
+            continues_in_process: false,
+            turn_start_replaced_provider: false,
+            provider_turn_offer: None,
+            run_result_reported: None,
+            generation_has_run_turn: false,
+            restarted_after_turn_from: None,
+            held_tool_rejections: None,
+            prepared_generation: None,
         })
     }
 
     pub fn runtime_retired(&self) -> bool {
         self.runtime_retired
+    }
+
+    pub(crate) fn can_continue(&mut self) -> bool {
+        !self.closed
+            && self.failure.is_none()
+            && !self.transport_terminated
+            && !self.runtime_retired
+            && self.transport.is_usable()
     }
 
     pub fn process_id(&self) -> u32 {
@@ -432,6 +532,10 @@ impl AcpxProviderSession {
 
     pub fn turn_control_capabilities(&self) -> AcpxTurnControlCapabilities {
         self.turn_controls
+    }
+
+    pub fn take_initial_goal(&mut self) -> Option<Value> {
+        self.initial_goal.take()
     }
 
     pub fn state(&self) -> &AcpxProviderState {
@@ -506,10 +610,10 @@ impl AcpxProviderSession {
             || self.failure.is_some()
             || self.transport_terminated
             || self.runtime_retired
-            || !self.completed_turn_observed
+            || !(self.completed_turn_observed || self.prepared_generation.is_some())
             || self.state.active_turn_id().is_some()
             || self.state.has_pending_requests()
-            || self.transport.buffered_events().len() != 0
+            || !self.park_tail_is_quiet()
         {
             return Ok(false);
         }
@@ -529,8 +633,7 @@ impl AcpxProviderSession {
             return Ok(false);
         };
         // Polling still owns every frame observed during these reads.
-        Ok(self.validate_dormant_snapshot(&snapshot).is_ok()
-            && self.transport.buffered_events().len() == 0)
+        Ok(self.validate_dormant_snapshot(&snapshot).is_ok() && self.park_tail_is_quiet())
     }
 
     /// Read the same live sidecar before exposing its in-memory pending ledger.
@@ -538,32 +641,64 @@ impl AcpxProviderSession {
     pub fn verify_live_request_snapshot(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, String>, LocalRunnerError> {
+        match self.read_live_request_snapshot(None)? {
+            LiveRequestSnapshot::Requests(requests) => Ok(requests),
+            LiveRequestSnapshot::TurnChanged => Err(LocalRunnerError::invalid(
+                "ACPX request snapshot changed session or turn",
+            )),
+            LiveRequestSnapshot::TimedOut(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read_live_request_snapshot(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<LiveRequestSnapshot, LocalRunnerError> {
         self.ensure_open()?;
         if self.runtime_retired || self.transport_terminated {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot requires a live provider",
             ));
         }
-        let snapshot = self
-            .transport
-            .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?;
+        let snapshot = match deadline {
+            Some(deadline) => match self
+                .transport
+                .observe_within(GeneratedAcpxSidecarCommand::SessionSnapshot, deadline)?
+            {
+                ObservationOutcome::Success(snapshot) => snapshot,
+                ObservationOutcome::Rejected(error) => return Err(error),
+                ObservationOutcome::TimedOut(error) => {
+                    return Ok(LiveRequestSnapshot::TimedOut(error))
+                }
+            },
+            None => self
+                .transport
+                .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?,
+        };
         let identity: AcpxProviderSessionIdentity =
             serde_json::from_value(snapshot["identity"].clone()).map_err(|_| {
                 LocalRunnerError::invalid("ACPX request snapshot identity is invalid")
             })?;
         if identity != self.identity
             || snapshot["runId"].as_str() != Some(self.config.run_id.as_str())
-            || snapshot["turnId"].as_str() != self.state.active_turn_id()
         {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot changed session or turn",
             ));
         }
+        if snapshot["turnId"].as_str() != self.state.active_turn_id() {
+            return Ok(LiveRequestSnapshot::TurnChanged);
+        }
         live_snapshot_requests(&snapshot, self.state.active_turn_id())
+            .map(LiveRequestSnapshot::Requests)
     }
 
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision
+    }
+
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.transport.bound_requests_by(deadline)
     }
 
     /// Session controls are independent of a prompt's receipt epoch.
@@ -572,6 +707,7 @@ impl AcpxProviderSession {
         command: GeneratedAcpxSidecarCommand,
         payload: Value,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.ensure_open()?;
         if !matches!(
             command,
@@ -580,6 +716,16 @@ impl AcpxProviderSession {
                 | GeneratedAcpxSidecarCommand::SessionGoalClear
         ) {
             return Err(LocalRunnerError::invalid("not an ACPX goal control"));
+        }
+        if command == GeneratedAcpxSidecarCommand::SessionGoalGet {
+            if let Some(deadline) = self.transport.request_deadline() {
+                return match self.transport.observe_within(command, deadline)? {
+                    ObservationOutcome::Success(value) => Ok(value),
+                    ObservationOutcome::Rejected(error) | ObservationOutcome::TimedOut(error) => {
+                        Err(error)
+                    }
+                };
+            }
         }
         self.transport.request(command, payload)
     }
@@ -604,6 +750,7 @@ impl AcpxProviderSession {
         working_directory: &Path,
         performance: bool,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.rejected_start_resumable = false;
         self.ensure_open()?;
         if self.runtime_retired {
@@ -654,12 +801,25 @@ impl AcpxProviderSession {
         // provider turn originated a late HTTP callback. Reap the old sidecar
         // and provider before releasing its call-ID tombstones, then resume
         // the same verified persistent session in a fresh process generation.
-        let provider_restarted = self.state.has_settled_turns();
-        if provider_restarted {
-            if let Err(error) = self.restart_idle_provider() {
+        // A quiet Claude generation that the turn-end path kept continues in
+        // place instead: its tool calls are bound to their announcing turn and
+        // its tombstones are retained below.
+        let continue_in_process = self.continues_in_process
+            && !rotate_turn_identity_ledger
+            && !self.tool_bridge.replay_history_blocks_admission()
+            && !self.reserved_tool_bridge.replay_history_blocks_admission()
+            && self.background_work_is_quiet();
+        self.continues_in_process = false;
+        self.quiet_turn_observed = false;
+        self.provider_turn_offer = None;
+        let restart_now = self.generation_has_run_turn && !continue_in_process;
+        if restart_now {
+            if let Err(error) = self.restart_idle_provider(None) {
                 return Err(self.fail_closed(error));
             }
         }
+        let provider_restarted = restart_now || self.restarted_after_turn_from.is_some();
+        self.turn_start_replaced_provider = provider_restarted;
         if rotate_turn_identity_ledger {
             if let Err(error) = self
                 .state
@@ -693,6 +853,9 @@ impl AcpxProviderSession {
                 "ACPX reserved tool receipt rotation failed: {error}"
             ))));
         }
+        self.generation_has_run_turn = true;
+        self.restarted_after_turn_from = None;
+        self.prepared_generation = None;
         let response = match self.transport.request_turn_start(
             json!({"turnId":turn_id,"message":message,"performance":performance}),
         ) {
@@ -786,11 +949,24 @@ impl AcpxProviderSession {
                 "ACPX interruption named a stale or inactive turn",
             ));
         }
-        let response = match self.transport.request(
-            GeneratedAcpxSidecarCommand::TurnCancel,
+        self.cancelled_turn_id = Some(turn_id.to_owned());
+        let response = match self.transport.request_turn_cancel(
             json!({"turnId":turn_id,"reason":bounded_reason(reason)}),
+            Instant::now()
+                + ACPX_TURN_CANCEL_ACK_TIMEOUT.min(self.config.transport.request_timeout),
         ) {
-            Ok(response) => response,
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                // The cancel was delivered but its reply is missing. Its turn
+                // terminal still arrives through polling, and turn.stop can
+                // reap a provider that never stops. Failing closed here would
+                // block every controller command for the whole request bound
+                // and discard that terminal. The sidecar may have retired its
+                // runtime in the lost reply, so never admit another prompt.
+                // The caller receives no confirmation: Null is not a reply.
+                self.runtime_retired = true;
+                return Ok(Value::Null);
+            }
             Err(error) => return Err(self.fail_closed(error)),
         };
         if response.get("cancelled").and_then(Value::as_bool) != Some(true) {
@@ -809,7 +985,16 @@ impl AcpxProviderSession {
         timeout: Duration,
     ) -> Result<Option<Vec<AcpxProviderStateEvent>>, LocalRunnerError> {
         Ok(self
-            .poll_output(timeout, false, None)?
+            .poll_output(timeout, false, None, false)?
+            .map(|(events, _)| events))
+    }
+
+    pub fn poll_awaited_event(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Vec<AcpxProviderStateEvent>>, LocalRunnerError> {
+        Ok(self
+            .poll_output(timeout, false, None, true)?
             .map(|(events, _)| events))
     }
 
@@ -818,6 +1003,7 @@ impl AcpxProviderSession {
         timeout: Duration,
         disconnected: bool,
         last_goal_revision: Option<u64>,
+        awaited: bool,
     ) -> Result<Option<(Vec<AcpxProviderStateEvent>, Option<Value>)>, LocalRunnerError> {
         self.ensure_open()?;
         let event = match self.transport.poll_event(timeout) {
@@ -825,6 +1011,11 @@ impl AcpxProviderSession {
             Err(error) => return Err(self.fail_closed(error)),
         };
         let Some(mut event) = event else {
+            if awaited {
+                if let Some(error) = self.transport.exited_error("provider turn wait") {
+                    return Err(self.fail_closed(error));
+                }
+            }
             return Ok(None);
         };
         let mut terminal_goal = None;
@@ -873,6 +1064,18 @@ impl AcpxProviderSession {
                 payload.insert("origin".to_owned(), origin);
             }
         }
+        if event.event_type == GeneratedAcpxSidecarEventType::RuntimeTurnStarted {
+            return match self.admit_provider_turn(&event, awaited) {
+                Ok(started) => Ok(Some((vec![started], terminal_goal))),
+                Err(error) => Err(self.fail_closed(error)),
+            };
+        }
+        let terminal_quiet = event.event_type == GeneratedAcpxSidecarEventType::RuntimeTurnTerminal
+            && generation::reports_no_live_background_tasks(&event.payload);
+        let terminal_live = (event.event_type
+            == GeneratedAcpxSidecarEventType::RuntimeTurnTerminal)
+            .then(|| provider_turn::reported_live_background_tasks(&event.payload))
+            .flatten();
         let mut next_state = self.state.clone();
         let events = match next_state.accept_event(&event) {
             Ok(events) => events,
@@ -881,6 +1084,7 @@ impl AcpxProviderSession {
         let mut next_bridge = self.tool_bridge.clone();
         let mut next_reserved_bridge = self.reserved_tool_bridge.clone();
         let mut reconciled_events = Vec::with_capacity(events.len());
+        let mut retryable_rejections = Vec::new();
         for event in events {
             let mut expose_event = true;
             match &event {
@@ -916,15 +1120,28 @@ impl AcpxProviderSession {
                     if let Err(error) =
                         bridge.begin_call(call_id.clone(), operation_id.clone(), input.clone())
                     {
-                        return Err(self.fail_closed(LocalRunnerError::invalid(format!(
-                            "ACPX provider tool authorization failed: {error}"
-                        ))));
+                        if !error.is_retryable() {
+                            return Err(self.fail_closed(LocalRunnerError::invalid(format!(
+                                "ACPX provider tool authorization failed: {error}"
+                            ))));
+                        }
+                        if let Err(error) = next_state.complete_tool(call_id, operation_id) {
+                            return Err(self.fail_closed(error));
+                        }
+                        retryable_rejections.push((
+                            call_id.clone(),
+                            error.safe_provider_message().unwrap_or_default().to_owned(),
+                        ));
+                        expose_event = false;
                     }
                 }
                 AcpxProviderStateEvent::SemanticResult(result) => {
                     if is_reserved_terminal_result(result) {
                         if let Err(error) = validate_reserved_terminal_result(&next_state, result) {
                             return Err(self.fail_closed(error));
+                        }
+                        if result.ok {
+                            self.record_run_result();
                         }
                         if let Err(error) =
                             next_reserved_bridge.apply_result(crate::provider_bridge::ToolResult {
@@ -1026,12 +1243,86 @@ impl AcpxProviderSession {
                 self.completed_turn_observed = *status
                     == crate::acpx_event_payload::AcpxTurnStatus::Completed
                     && self.state.active_turn_id() == Some(turn_id.as_str());
+                self.quiet_turn_observed = self.completed_turn_observed
+                    && terminal_quiet
+                    && self.config.agent == "claude"
+                    && self.cancelled_turn_id.as_deref() != Some(turn_id.as_str());
             }
         }
+        let terminal_completed = self.completed_turn_observed;
+        let terminal_turn = reconciled_events.iter().find_map(|event| match event {
+            AcpxProviderStateEvent::TurnTerminal { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        });
         self.state = next_state;
         self.tool_bridge = next_bridge;
         self.reserved_tool_bridge = next_reserved_bridge;
+        if let Some(turn_id) = (!retryable_rejections.is_empty())
+            .then(|| self.state.active_turn_id().map(str::to_owned))
+            .flatten()
+        {
+            for (call_id, message) in retryable_rejections {
+                if let Some(held) = self.held_tool_rejections.as_mut() {
+                    held.push((call_id, turn_id.clone(), message));
+                } else {
+                    self.reject_tool_call(&call_id, &turn_id, &message)?;
+                }
+            }
+        }
+        if let Some(turn_id) = terminal_turn {
+            self.offer_provider_turn(&turn_id, terminal_completed, terminal_live);
+        }
         Ok(Some((reconciled_events, terminal_goal)))
+    }
+
+    fn reject_tool_call(
+        &mut self,
+        call_id: &str,
+        turn_id: &str,
+        message: &str,
+    ) -> Result<(), LocalRunnerError> {
+        let response = self
+            .transport
+            .request_tool_resolve(json!({
+                "callId": call_id,
+                "turnId": turn_id,
+                "error": {"message": message},
+            }))
+            .map_err(|(error, _)| self.fail_closed(error))?;
+        self.verify_resolution(&response, "tool")
+    }
+
+    /// Holds provider tool rejections from `poll_output` until
+    /// `release_tool_rejections`. The backend can then save the outputs that
+    /// it read before a rejection, before the provider sees that rejection.
+    pub(crate) fn hold_tool_rejections(&mut self) {
+        self.held_tool_rejections.get_or_insert_with(Vec::new);
+    }
+
+    pub(crate) fn has_held_tool_rejections(&self) -> bool {
+        self.held_tool_rejections
+            .as_ref()
+            .is_some_and(|held| !held.is_empty())
+    }
+
+    /// Sends the held tool rejections in their polled order. With
+    /// `keep_holding`, later rejections are held again.
+    pub(crate) fn release_tool_rejections(
+        &mut self,
+        keep_holding: bool,
+    ) -> Result<(), LocalRunnerError> {
+        let held = if keep_holding {
+            self.held_tool_rejections
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        } else {
+            self.held_tool_rejections.take().unwrap_or_default()
+        };
+        for (call_id, turn_id, message) in held {
+            self.reject_tool_call(&call_id, &turn_id, &message)?;
+        }
+        Ok(())
     }
 
     pub fn deliver_tool_result(&mut self, result: &ToolResult) -> Result<(), LocalRunnerError> {
@@ -1049,12 +1340,17 @@ impl AcpxProviderSession {
         };
         let duplicate = bridge.has_completed_call(&result.call_id);
         let detached = bridge.turn_closed();
+        let reported_run_result =
+            is_reserved_terminal_operation(&result.operation_id) && !result.is_error;
         bridge.apply_result(result.clone()).map_err(|error| {
             LocalRunnerError::invalid(format!(
                 "ACPX tool result for call {} operation {} is invalid: {error}",
                 result.call_id, result.operation_id
             ))
         })?;
+        if reported_run_result {
+            self.record_run_result();
+        }
         if duplicate {
             return Ok(());
         }
@@ -1068,12 +1364,13 @@ impl AcpxProviderSession {
         let resolution = if result.is_error {
             // The durable result remains authoritative for correlation and
             // retry bookkeeping, but provider-facing failures expose only a
-            // fixed diagnostic. Internal dispatcher payloads must not cross
-            // the sidecar boundary on the separate success-result channel.
+            // stable code and validated field rules. Internal dispatcher
+            // payloads must not cross the sidecar boundary on the separate
+            // success-result channel.
             let message = if is_reserved_terminal_operation(&result.operation_id) {
                 reserved_terminal_feedback(&result.result)
             } else {
-                "Paperclip semantic operation failed".to_owned()
+                semantic_failure_feedback(&result.result)
             };
             json!({
                 "callId":result.call_id,
@@ -1088,12 +1385,19 @@ impl AcpxProviderSession {
                 "error":Value::Null,
             })
         };
-        let response = match self
-            .transport
-            .request(GeneratedAcpxSidecarCommand::ToolResolve, resolution)
-        {
+        let response = match self.transport.request_tool_resolve(resolution) {
             Ok(response) => response,
-            Err(error) => return Err(self.fail_closed(error)),
+            // This session's own turn.cancel retired the call before its result
+            // arrived, and the turn terminal may still be buffered. The provider
+            // can never receive this result, exactly as after a polled terminal,
+            // so keep the durable result instead of failing the transport.
+            Err((_, true)) if self.cancelled_turn_id.as_deref() == Some(turn_id.as_str()) => {
+                self.state = next_state;
+                self.tool_bridge = next_bridge;
+                self.reserved_tool_bridge = next_reserved_bridge;
+                return Ok(());
+            }
+            Err((error, _)) => return Err(self.fail_closed(error)),
         };
         self.verify_resolution(&response, "tool")?;
         self.state = next_state;
@@ -1307,7 +1611,8 @@ impl AcpxProviderSession {
         Ok(())
     }
 
-    fn restart_idle_provider(&mut self) -> Result<(), LocalRunnerError> {
+    fn restart_idle_provider(&mut self, deadline: Option<Instant>) -> Result<(), LocalRunnerError> {
+        self.transport.bound_requests_by(deadline);
         let suspended = self.transport.request(
             GeneratedAcpxSidecarCommand::SessionSuspend,
             json!({"reason":"ACPX turn receipt epoch rotation"}),
@@ -1322,7 +1627,8 @@ impl AcpxProviderSession {
             &restart_config.transport,
             &restart_config.agent,
         )?;
-        let (replacement_identity, _, turn_controls) =
+        replacement.bound_requests_by(deadline);
+        let (replacement_identity, _, turn_controls, _initial_goal) =
             match bootstrap(&mut replacement, &restart_config) {
                 Ok(value) => value,
                 Err(error) => {
@@ -1339,7 +1645,12 @@ impl AcpxProviderSession {
         }
         self.transport = replacement;
         self.turn_controls = turn_controls;
+        self.initial_goal = None;
         self.transport_terminated = false;
+        self.generation_has_run_turn = false;
+        self.quiet_turn_observed = false;
+        self.continues_in_process = false;
+        self.provider_turn_offer = None;
         Ok(())
     }
 
@@ -1399,7 +1710,7 @@ impl AcpxProviderSession {
 fn reserved_terminal_feedback(result: &Value) -> String {
     const MAX_FEEDBACK_CHARS: usize = 2_000;
     if result.get("success").and_then(Value::as_bool) != Some(false) {
-        return "Paperclip semantic operation failed".to_owned();
+        return GENERIC_SEMANTIC_FAILURE.to_owned();
     }
     let text = result
         .get("contentItems")
@@ -1408,13 +1719,13 @@ fn reserved_terminal_feedback(result: &Value) -> String {
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("inputText"))
         .and_then(|item| item.get("text"))
         .and_then(Value::as_str)
-        .unwrap_or("Paperclip semantic operation failed");
+        .unwrap_or(GENERIC_SEMANTIC_FAILURE);
     let mut bounded = text.chars().take(MAX_FEEDBACK_CHARS).collect::<String>();
     if text.chars().count() > MAX_FEEDBACK_CHARS {
         bounded.push_str("…");
     }
     if bounded.trim().is_empty() {
-        "Paperclip semantic operation failed".to_owned()
+        GENERIC_SEMANTIC_FAILURE.to_owned()
     } else {
         bounded
     }
@@ -1578,40 +1889,120 @@ impl Drop for AcpxProviderSession {
     }
 }
 
-fn session_open_params(config: &AcpxProviderSessionConfig, sidecar_tools: &[Value]) -> Value {
+pub(crate) struct AcpxSessionOpenFrameParams<'a> {
+    pub runtime_directory: &'a Path,
+    pub harness_state_directory: Option<&'a Path>,
+    pub normalized_session_id: &'a str,
+    pub working_directory: &'a Path,
+    pub agent: &'a str,
+    pub model: &'a str,
+    pub permission_mode: AcpxPermissionMode,
+    pub permission_mode_pinned: bool,
+    pub provider_policy: Option<&'a AcpxProviderRuntimePolicy>,
+    pub system_instructions: &'a str,
+    pub runtime_context: &'a Value,
+    pub tool_set: &'a AuthorizedToolSet,
+    pub expected_identity: Option<&'a AcpxProviderSessionIdentity>,
+    pub candidate_admission: Option<&'a crate::acpx_candidate_admission::AcpxCandidateAdmission>,
+    pub claude_effort: Option<&'a str>,
+    pub grok_effort: Option<&'a str>,
+    pub grok_disable_web_search: Option<bool>,
+    pub pi_thinking_level: Option<PiThinkingLevel>,
+    pub mode: Option<&'a str>,
+}
+
+fn build_session_open_params(
+    input: &AcpxSessionOpenFrameParams<'_>,
+    sidecar_tools: &[Value],
+) -> Value {
     let mut params = json!({
-        "runtimeDirectory": config.runtime_directory,
-        "normalizedSessionId": config.normalized_session_id,
-        "workingDirectory": config.working_directory,
-        "agent": config.agent,
-        "model": config.model,
-        "permissionMode": config.permission_mode,
-        "permissionModePinned": config.permission_mode_pinned,
-        "providerPolicy": config.provider_policy,
-        "systemInstructions": config.system_instructions,
-        "runtimeContext": config.runtime_context,
-        "tools": &sidecar_tools,
-        "expectedIdentity": config.expected_identity,
+        "runtimeDirectory": input.runtime_directory,
+        "normalizedSessionId": input.normalized_session_id,
+        "workingDirectory": input.working_directory,
+        "agent": input.agent,
+        "model": input.model,
+        "permissionMode": input.permission_mode,
+        "permissionModePinned": input.permission_mode_pinned,
+        "providerPolicy": input.provider_policy,
+        "systemInstructions": input.system_instructions,
+        "runtimeContext": input.runtime_context,
+        "tools": sidecar_tools,
+        "expectedIdentity": input.expected_identity,
     });
-    if let Some(admission) = &config.candidate_admission {
+    if let Some(admission) = input.candidate_admission {
         params["candidateAdmission"] = json!(admission);
     }
-    if let Some(effort) = &config.claude_effort {
+    if let Some(effort) = input.claude_effort {
         params["claudeEffort"] = json!(effort);
     }
-    if let Some(effort) = &config.grok_effort {
+    if let Some(effort) = input.grok_effort {
         params["grokEffort"] = json!(effort);
     }
-    if let Some(disabled) = config.grok_disable_web_search {
+    if let Some(disabled) = input.grok_disable_web_search {
         params["grokDisableWebSearch"] = json!(disabled);
     }
-    if let Some(level) = config.pi_thinking_level {
+    if let Some(level) = input.pi_thinking_level {
         params["piThinkingLevel"] = json!(level);
     }
-    if let Some(mode) = config.mode.as_deref() {
+    if let Some(mode) = input.mode {
         params["mode"] = json!(mode);
     }
+    if let Some(directory) = input.harness_state_directory {
+        params["harnessStateDirectory"] = json!(directory);
+    }
     params
+}
+
+pub(crate) fn validate_session_open_frame_budget(
+    input: &AcpxSessionOpenFrameParams<'_>,
+) -> Result<usize, LocalRunnerError> {
+    let sidecar_tools = sidecar_run_tool_operations(input.tool_set);
+    let params = build_session_open_params(input, &sidecar_tools);
+    let frame = json!({
+        "protocolVersion": GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+        "id": 2u64,
+        "command": GeneratedAcpxSidecarCommand::SessionOpen.as_str(),
+        "params": params,
+    });
+    let frame_bytes = serde_json::to_vec(&frame).map_err(|error| {
+        LocalRunnerError::invalid(format!(
+            "ACPX session.open request is not serializable: {error}"
+        ))
+    })?;
+    if frame_bytes.len() > ACPX_SIDECAR_MAX_FRAME_BYTES {
+        return Err(LocalRunnerError::invalid(format!(
+            "ACPX session.open request exceeds the {ACPX_SIDECAR_MAX_FRAME_BYTES}-byte frame limit ({} bytes across systemInstructions, runtimeContext, and authorized tools)",
+            frame_bytes.len()
+        )));
+    }
+    Ok(frame_bytes.len())
+}
+
+fn session_open_params(config: &AcpxProviderSessionConfig, sidecar_tools: &[Value]) -> Value {
+    build_session_open_params(
+        &AcpxSessionOpenFrameParams {
+            runtime_directory: &config.runtime_directory,
+            harness_state_directory: config.harness_state_directory.as_deref(),
+            normalized_session_id: &config.normalized_session_id,
+            working_directory: &config.working_directory,
+            agent: &config.agent,
+            model: &config.model,
+            permission_mode: config.permission_mode,
+            permission_mode_pinned: config.permission_mode_pinned,
+            provider_policy: config.provider_policy.as_ref(),
+            system_instructions: &config.system_instructions,
+            runtime_context: &config.runtime_context,
+            tool_set: &config.tool_set,
+            expected_identity: config.expected_identity.as_ref(),
+            candidate_admission: config.candidate_admission.as_ref(),
+            claude_effort: config.claude_effort.as_deref(),
+            grok_effort: config.grok_effort.as_deref(),
+            grok_disable_web_search: config.grok_disable_web_search,
+            pi_thinking_level: config.pi_thinking_level,
+            mode: config.mode.as_deref(),
+        },
+        sidecar_tools,
+    )
 }
 
 fn initialize_params(config: &AcpxProviderSessionConfig) -> Value {
@@ -1630,6 +2021,7 @@ fn bootstrap(
         AcpxProviderSessionIdentity,
         AcpxProviderState,
         AcpxTurnControlCapabilities,
+        Option<Value>,
     ),
     LocalRunnerError,
 > {
@@ -1646,6 +2038,13 @@ fn bootstrap(
     )?;
     let identity = verify_open_response(&opened, transport.process_id(), config)?;
     let turn_controls = verified_turn_controls(opened.get("turnControls"), &config.agent)?;
+    let initial_goal = opened
+        .get("goal")
+        .filter(|value| {
+            value.get("schema").and_then(Value::as_str)
+                == Some("paperclip.session_goal.snapshot.v1")
+        })
+        .cloned();
 
     let attached = transport.request(
         GeneratedAcpxSidecarCommand::RunAttach,
@@ -1666,6 +2065,7 @@ fn bootstrap(
         identity,
         AcpxProviderState::new(&config.run_id)?,
         turn_controls,
+        initial_goal,
     ))
 }
 
@@ -1897,7 +2297,61 @@ fn with_cleanup_error(
         Err(cleanup) => LocalRunnerError::invalid(format!(
             "{error}; ACPX sidecar cleanup also failed: {cleanup}"
         ))
-        .with_provider_failure(error.provider_failure()),
+        .with_provider_failure(error.provider_failure())
+        .with_command_rejection(error.command_rejection())
+        .with_sidecar_rejection(error.sidecar_rejection()),
+    }
+}
+
+#[cfg(all(test, unix))]
+impl AcpxProviderSession {
+    /// A session with `turn_id` active whose sidecar is the shell script at
+    /// `script`.
+    pub(crate) fn scripted_turn_for_test(
+        mut config: AcpxProviderSessionConfig,
+        identity: AcpxProviderSessionIdentity,
+        script: &Path,
+        turn_id: &str,
+        ready_events: usize,
+    ) -> Self {
+        config.transport.command = PathBuf::from("/bin/sh");
+        config.transport.args = vec![script.to_string_lossy().into_owned()];
+        config.transport.verified_launch = None;
+        let mut transport =
+            AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent).unwrap();
+        transport.buffer_events_for_test(ready_events).unwrap();
+        let mut state = AcpxProviderState::new(&config.run_id).unwrap();
+        state.begin_turn(turn_id).unwrap();
+        let mut tool_bridge = ProviderToolBridge::default();
+        tool_bridge.prepare(config.tool_set.clone()).unwrap();
+        AcpxProviderSession {
+            transport,
+            state,
+            identity,
+            tool_bridge,
+            reserved_tool_bridge: reserved_terminal_tool_bridge().unwrap(),
+            turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
+            catalog_revision: config.catalog_revision,
+            working_directory: config.working_directory.clone(),
+            config,
+            closed: false,
+            failure: None,
+            transport_terminated: false,
+            rejected_start_resumable: false,
+            runtime_retired: false,
+            cancelled_turn_id: None,
+            completed_turn_observed: false,
+            quiet_turn_observed: false,
+            continues_in_process: false,
+            turn_start_replaced_provider: false,
+            provider_turn_offer: None,
+            run_result_reported: None,
+            generation_has_run_turn: false,
+            restarted_after_turn_from: None,
+            prepared_generation: None,
+            held_tool_rejections: None,
+        }
     }
 }
 
@@ -2010,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_controls_require_exact_live_pi_capability_fields() {
+    fn turn_controls_require_an_admitted_agent_and_exact_live_capability_fields() {
         use super::*;
         assert_eq!(
             verified_turn_controls(None, "pi").unwrap(),
@@ -2029,7 +2483,20 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        for agent in ["codex", "claude", "cursor", "copilot"] {
+        assert!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "claude"
+            )
+            .unwrap()
+            .steering
+        );
+        assert!(verified_turn_controls(
+            Some(&json!({"steering":true,"queuedFollowUp":true})),
+            "claude"
+        )
+        .is_err());
+        for agent in ["codex", "cursor", "copilot"] {
             assert!(verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
                 agent
@@ -2131,6 +2598,7 @@ mod mode_tests {
             run_id: "run-1".to_owned(),
             catalog_revision: 1,
             runtime_directory: std::env::temp_dir(),
+            harness_state_directory: None,
             normalized_session_id: "session-1".to_owned(),
             working_directory: std::env::temp_dir(),
             permission_mode: AcpxPermissionMode::ApproveReads,
@@ -2235,6 +2703,7 @@ mod mode_tests {
             tool_bridge: ProviderToolBridge::default(),
             reserved_tool_bridge: ProviderToolBridge::default(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: cfg.catalog_revision,
             working_directory: cfg.working_directory.clone(),
             config: cfg,
@@ -2243,7 +2712,17 @@ mod mode_tests {
             transport_terminated: false,
             rejected_start_resumable: false,
             runtime_retired: false,
+            cancelled_turn_id: None,
             completed_turn_observed: false,
+            quiet_turn_observed: false,
+            continues_in_process: false,
+            turn_start_replaced_provider: false,
+            provider_turn_offer: None,
+            run_result_reported: None,
+            generation_has_run_turn: false,
+            restarted_after_turn_from: None,
+            held_tool_rejections: None,
+            prepared_generation: None,
         }
     }
 
@@ -2349,59 +2828,35 @@ mod mode_tests {
         }
     }
     #[test]
-    fn pending_profile_cannot_launch_even_with_explicit_policy() {
+    fn released_antigravity_launches_with_explicit_policy_and_without_candidate_grant() {
         let mut config = config();
         config.agent = "antigravity".to_owned();
+        config.mode = None;
         config.pi_thinking_level = None;
-        assert!(config
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("qualification is pending"));
-    }
-
-    #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn candidate_admission_is_bound_and_carried_through_both_bootstrap_requests() {
-        let mut cfg = config();
-        assert!(initialize_params(&cfg).get("candidateAdmission").is_none());
-        assert!(session_open_params(&cfg, &[])
+        config.validate().unwrap();
+        assert!(initialize_params(&config)
             .get("candidateAdmission")
             .is_none());
-        cfg.agent = "antigravity".to_owned();
-        cfg.mode = None;
+        assert!(session_open_params(&config, &[])
+            .get("candidateAdmission")
+            .is_none());
+        // A /swarm turn keeps no candidate grant and names its provider mode;
+        // the sidecar, not the Runner, decides which agent modes it accepts.
+        let mut swarm = config.clone();
+        swarm.mode = Some("swarm".to_owned());
+        swarm.validate().unwrap();
+        assert_eq!(session_open_params(&swarm, &[])["mode"], json!("swarm"));
+        assert!(session_open_params(&swarm, &[])
+            .get("candidateAdmission")
+            .is_none());
+        // Released Antigravity refuses any injected candidate grant.
         let admission = crate::acpx_candidate_admission::test_admission(
-            &cfg.run_id,
-            &cfg.normalized_session_id,
+            &config.run_id,
+            &config.normalized_session_id,
         );
-        cfg.candidate_admission = Some(admission.clone());
-        cfg.validate().unwrap();
-        assert_eq!(
-            initialize_params(&cfg)["candidateAdmission"],
-            json!(admission)
-        );
-        assert_eq!(
-            session_open_params(&cfg, &[])["candidateAdmission"],
-            json!(admission)
-        );
-        for (field, value) in [
-            ("run", "different-run"),
-            ("session", "different-session"),
-            ("model", "different-model"),
-            ("agent", "codex"),
-        ] {
-            let mut invalid = cfg.clone();
-            match field {
-                "run" => invalid.run_id = value.to_owned(),
-                "session" => invalid.normalized_session_id = value.to_owned(),
-                "model" => invalid.model = value.to_owned(),
-                "agent" => invalid.agent = value.to_owned(),
-                _ => unreachable!(),
-            }
-            assert!(invalid.validate().is_err(), "{field}");
-        }
-        cfg.candidate_admission.as_mut().unwrap().expires_at = 0;
-        assert!(cfg.validate().is_err());
+        let mut granted = config.clone();
+        granted.candidate_admission = Some(admission);
+        assert!(granted.validate().is_err());
     }
 
     #[test]
@@ -2707,5 +3162,39 @@ mod mode_tests {
         config.expected_identity = Some(identity.clone());
         config.pi_thinking_level = Some(PiThinkingLevel::High);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_session_open_payload_exceeding_frame_limit() {
+        let mut config = self::config();
+        config.system_instructions = "x".repeat(950 * 1024);
+        let skills = (0..300)
+            .map(|index| {
+                json!({
+                    "key": format!("company/skill-{index:03}"),
+                    "slug": format!("skill-{index:03}"),
+                    "runtimeName": format!("skill-{index:03}"),
+                    "bundle": {
+                        "rootPath": format!("/var/lib/paperclip/runtime-assets/bundles/{index:064x}"),
+                        "entryPath": "SKILL.md",
+                        "digest": format!("sha256:{index:064x}"),
+                        "fileCount": 4,
+                        "byteSize": 2048
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        config.runtime_context = json!({
+            "schema": "paperclip.native-runtime-context.v1",
+            "skills": skills,
+        });
+        let error = config
+            .validate()
+            .expect_err("950 KiB instructions + 300 skills must fail session.open frame budget")
+            .to_string();
+        assert!(
+            error.contains("frame limit"),
+            "expected frame limit error, got: {error}"
+        );
     }
 }

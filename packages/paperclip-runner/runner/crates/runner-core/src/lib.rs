@@ -9,13 +9,18 @@ pub mod acpx_provider_checkpoint;
 pub mod acpx_provider_session;
 pub mod acpx_provider_state;
 pub mod acpx_sidecar_transport;
+mod acpx_tool_failure_feedback;
+mod acpx_turn_dispatch;
+mod attachment_download;
 pub mod aws_agentcore_provider;
+pub mod azure_foundry_provider;
 pub mod claude_managed_provider;
 pub mod codex_provider;
 mod codex_startup_trust;
 mod codex_usage;
 mod configured_environment;
 mod credential_observer;
+mod credential_write_back;
 mod cursor_cloud_proxy;
 pub mod dot_provider_backend;
 pub mod durable;
@@ -31,6 +36,8 @@ pub mod managed_provider;
 pub mod managed_provider_backend;
 pub mod native_provider_backend;
 pub mod oom_score;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod process_lineage;
 pub mod process_supervisor;
 pub mod provider_backend;
 pub mod provider_bridge;
@@ -383,3 +390,5 @@ mod tests {
 
 #[cfg(unix)]
 pub mod runtime_notifications;
+#[cfg(unix)]
+pub mod runtime_skills;

@@ -1,4 +1,5 @@
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -88,11 +89,13 @@ function localAdminActor() {
 
 describe("instance settings routes", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
+    // Use dynamic import() rather than vi.importActual() so middleware and routes
+    // share the same module instances (and WeakMap/replay-fence state) in Vitest.
     const [{ errorHandler }, { instanceSettingsRoutes }, { cloudControlMiddleware }, controlIdentity] = await Promise.all([
-      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-      vi.importActual<typeof import("../routes/instance-settings.js")>("../routes/instance-settings.js"),
-      vi.importActual<typeof import("../middleware/cloud-control.js")>("../middleware/cloud-control.js"),
-      vi.importActual<typeof import("../services/cloud-runtime-identity.js")>("../services/cloud-runtime-identity.js"),
+      import("../middleware/index.js"),
+      import("../routes/instance-settings.js"),
+      import("../middleware/cloud-control.js"),
+      import("../services/cloud-runtime-identity.js"),
     ]);
     return { errorHandler, instanceSettingsRoutes, cloudControlMiddleware, controlIdentity };
   });
@@ -100,7 +103,7 @@ describe("instance settings routes", () => {
   function createApp(actor: any, pluginWorkers?: PluginWorkerManager, prepareBackup?: () => Promise<boolean>, verifyControl = false) {
     const { errorHandler, instanceSettingsRoutes, cloudControlMiddleware } = routeModules.value;
     const app = express();
-    app.use(express.json());
+    app.use(express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: (req, _res, raw) => { Reflect.set(req, "rawBody", raw); } }));
     app.use((req, _res, next) => {
       req.actor = actor;
       next();
@@ -254,6 +257,70 @@ describe("instance settings routes", () => {
       driver: "local",
       status: "active",
       config: {},
+    });
+  });
+
+  describe("3-column decision inbox access", () => {
+    const path = "/api/instance/settings/experimental";
+    const enabled = { enableThreeColumnDecisionInbox: true };
+    const cloudAdmin = { ...localAdminActor(), userId: "owner", source: "cloud_tenant", canManageExperimentalSettings: true };
+    beforeEach(() => {
+      vi.stubEnv("PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS", JSON.stringify({ enableThreeColumnDecisionInbox: ["employee"] }));
+      mockInstanceSettingsService.getExperimental.mockResolvedValue(enabled);
+      mockInstanceSettingsService.get.mockResolvedValue({ experimental: enabled });
+      mockInstanceSettingsService.updateExperimental.mockImplementation(async patch => ({
+        id: "instance", experimental: { ...enabled, ...patch },
+      }));
+    });
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([
+      localAdminActor(),
+      cloudAdmin,
+      { ...cloudAdmin, userId: "employee", supportSession: true },
+      { ...localAdminActor(), source: "session", userId: "other", userEmail: "employee@paperclip.ing" },
+      { ...localAdminActor(), source: "board_key", userId: "employee" },
+    ])("keeps the experiment off for an unverified $source actor", async actor => {
+      const app = createApp(actor);
+      const read = await request(app).get(path).set("x-paperclip-cloud-support-session", "1").expect(200);
+      expect(read.body.enableThreeColumnDecisionInbox).toBe(false);
+      expect(read.body.canUseThreeColumnDecisionInbox).toBeUndefined();
+      expect((await request(app).get("/api/instance/settings")).body.experimental.enableThreeColumnDecisionInbox).toBe(false);
+      await request(app).patch(path).send({ ...enabled, canUseThreeColumnDecisionInbox: true }).expect(403);
+      await request(app).patch(path).send({ enableThreeColumnDecisionInbox: false }).expect(403);
+      const other = await request(app).patch(path).send({ enableGoalsSidebarLink: true }).expect(200);
+      expect(other.body.enableThreeColumnDecisionInbox).toBe(false);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { ...cloudAdmin, userId: "employee" },
+      { ...localAdminActor(), source: "session", userId: "employee" },
+    ])("recognizes employees in a $source session without changing other readers", async actor => {
+      const app = createApp(actor);
+      const allowed = { ...enabled, canUseThreeColumnDecisionInbox: true };
+      expect((await request(app).get(path)).body).toEqual(allowed);
+      expect((await request(app).get("/api/instance/settings")).body.experimental).toEqual(allowed);
+      expect((await request(app).patch(path).send(enabled).expect(200)).body).toEqual(allowed);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith(enabled);
+      const other = await request(createApp(cloudAdmin)).get(path);
+      expect(other.body.enableThreeColumnDecisionInbox).toBe(false);
+      expect(enabled.enableThreeColumnDecisionInbox).toBe(true);
+    });
+
+    it.each([undefined, "not-json", '{"enableThreeColumnDecisionInbox":"employee"}'])(
+      "keeps restricted features off without a valid grant (%s)", async raw => {
+        vi.stubEnv("PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS", raw);
+        const app = createApp({ ...cloudAdmin, userId: "employee" });
+        expect((await request(app).get(path)).body.enableThreeColumnDecisionInbox).toBe(false);
+        await request(app).patch(path).send(enabled).expect(403);
+      },
+    );
+
+    it("does not grant employee users permission to manage other settings", async () => {
+      const app = createApp({ ...localAdminActor(), source: "session", userId: "employee", isInstanceAdmin: false });
+      await request(app).patch(path).send(enabled).expect(403);
+      expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
     });
   });
 
@@ -806,16 +873,35 @@ describe("instance settings routes", () => {
     });
 
     it("rejects a write that changes a hidden experimental toggle", async () => {
-      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableEnvironments";
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableChatConnectors";
       const app = await createApp(adminActor);
 
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableChatConnectors: true });
 
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
+    });
+
+    it("ignores retired always-on enableNativeRunner and enableEnvironments writes even when experimental settings are hidden", async () => {
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental";
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableEnvironments: true,
+        enableNativeRunner: true,
+      });
+      const app = await createApp(adminActor);
+
+      const res = await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableNativeRunner: false, enableEnvironments: false });
+
+      expect(res.status).toBe(200);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
+        enableNativeRunner: false,
+        enableEnvironments: false,
+      });
     });
 
     it("enforces a wildcard allowlist at the API and preserves hidden values", async () => {
@@ -825,7 +911,7 @@ describe("instance settings routes", () => {
 
       const rejected = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: true, enableIsolatedWorkspaces: true });
       expect(rejected.status).toBe(403);
       expect(rejected.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -833,20 +919,20 @@ describe("instance settings routes", () => {
       // Existing full-form clients may echo hidden values without changing them.
       const allowed = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: false, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: false, enableIsolatedWorkspaces: true });
       expect(allowed.status).toBe(200);
       expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
-        enableEnvironments: false, enableIsolatedWorkspaces: true,
+        enableBuiltInAgents: false, enableIsolatedWorkspaces: true,
       });
     });
 
     it("does not let an allowlist exception bypass an explicit API restriction", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.*,!instance.experimental.enableEnvironments,instance.experimental.enableEnvironments";
+        "instance.experimental.*,!instance.experimental.enableBuiltInAgents,instance.experimental.enableBuiltInAgents";
       const app = await createApp(adminActor);
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableBuiltInAgents: true });
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -854,7 +940,7 @@ describe("instance settings routes", () => {
 
     it("allows writes to non-hidden experimental toggles while others are hidden", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.enableEnvironments,instance.experimental.enableServerInfoDebugView";
+        "instance.experimental.enableBuiltInAgents,instance.experimental.enableServerInfoDebugView";
       const app = await createApp(adminActor);
 
       const res = await request(app)
@@ -895,16 +981,20 @@ describe("instance settings routes", () => {
     });
   });
 
-  describe("Cloud staging experiments", () => {
+  describe("Operator-visible experimental settings", () => {
     it.each([
-      ["team.staging.paperclip.app", 200],
-      ["team.paperclip.app", 403],
+      ["team.paperclip.app", "enableChatConnectors", 200],
+      ["team.staging.paperclip.app", undefined, 403],
+      ["team.paperclip.app", undefined, 403],
     ] as const)(
-      "keeps private Notebook operator-only under the real hidden wildcard on %s",
-      async (primaryHost, visibleExperimentStatus) => {
+      "keeps private Notebook operator-only under the real hidden wildcard on %s (visible=%s)",
+      async (primaryHost, visibleExperimentalSettings, visibleExperimentStatus) => {
         vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
         vi.stubEnv("PAPERCLIP_PRIMARY_HOST", primaryHost);
         vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental.*");
+        if (visibleExperimentalSettings !== undefined) {
+          vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", visibleExperimentalSettings);
+        }
         mockInstanceSettingsService.getExperimental.mockResolvedValue({
           enablePaperclipNotebook: false, enableChatConnectors: false,
         });
@@ -928,9 +1018,12 @@ describe("instance settings routes", () => {
       },
     );
 
-    it.each(["team.staging.paperclip.app", "team.paperclip.app"])(
-      "reads Cloud-enabled isolation and rejects disabling it through the real service on %s",
-      async (primaryHost) => {
+    it.each([
+      ["team.staging.paperclip.app", "enableIsolatedWorkspaces"],
+      ["team.paperclip.app", undefined],
+    ] as const)(
+      "reads Cloud-enabled isolation and rejects disabling it through the real service on %s (visible=%s)",
+      async (primaryHost, visibleExperimentalSettings) => {
         const { instanceSettingsService } = await vi.importActual<typeof import("../services/instance-settings.js")>(
           "../services/instance-settings.js",
         );
@@ -944,6 +1037,9 @@ describe("instance settings routes", () => {
         } as unknown as Parameters<typeof instanceSettingsService>[0];
         const service = instanceSettingsService(db, { runtimeEnv: {
           PAPERCLIP_PRIMARY_HOST: primaryHost,
+          ...(visibleExperimentalSettings !== undefined
+            ? { PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: visibleExperimentalSettings }
+            : {}),
           PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
             v: 1, mode: "cloud", catalogVersion: "test",
             features: { enableIsolatedWorkspaces: true }, plugins: { autoInstall: [] },
@@ -971,11 +1067,12 @@ describe("instance settings routes", () => {
     afterEach(() => vi.unstubAllEnvs());
 
     it.each(["instance.experimental", "instance.experimental.*"])(
-      "keeps hidden Cloud sandbox policy protected when staging reveals %s",
+      "keeps hidden Cloud sandbox policy protected when visible experimental settings reveal another control under %s",
       async (hidden) => {
         vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
         vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
         vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", hidden);
+        vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", "enableChatConnectors");
         mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
         const app = createApp(localAdminActor());
         await request(app).patch("/api/instance/settings/experimental")
@@ -984,10 +1081,11 @@ describe("instance settings routes", () => {
       },
     );
 
-    it("lets a staging admin change hidden experiments but keeps general settings locked", async () => {
+    it("lets an admin change experiments exposed via PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS while keeping general settings locked", async () => {
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
-      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
+      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.paperclip.app");
       vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental,instance.experimental.*,instance.general.censorUsernameInLogs");
+      vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", "enableChatConnectors");
       const app = createApp({
         type: "board", userId: "admin-1", source: "cloud_tenant",
         isInstanceAdmin: false, canManageExperimentalSettings: true,
@@ -998,9 +1096,9 @@ describe("instance settings routes", () => {
       expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
     });
 
-    it("keeps production locked even with a staging request hostname", async () => {
+    it("keeps experiments locked on a staging hostname when PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS is unset", async () => {
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
-      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.paperclip.app");
+      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
       vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental.*");
       const app = createApp(localAdminActor());
       await request(app).patch("/api/instance/settings/experimental")
@@ -1008,9 +1106,10 @@ describe("instance settings routes", () => {
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
     });
 
-    it("still denies ordinary board members on staging", async () => {
+    it("still denies ordinary board members even when PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS exposes a control", async () => {
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
       vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
+      vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", "enableChatConnectors");
       const app = createApp({ type: "board", userId: "member-1", source: "session", isInstanceAdmin: false });
       await request(app).patch("/api/instance/settings/experimental").send({ enableChatConnectors: true }).expect(403);
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -1189,6 +1288,46 @@ describe("instance settings routes", () => {
         mockReadIdleSleepSafety.mockResolvedValue({ version: 3, backgroundWork: "none" });
       });
       afterEach(() => vi.unstubAllEnvs());
+
+      it("reads the same owner and deadline scope through the real body-bound middleware and production handler", async () => {
+        const raw = JSON.stringify({ idleCapabilities: catalog });
+        const token = assertion({ action: "task-drain:read-body", idleCapabilities: undefined, bodySha256: createHash("sha256").update(raw).digest("hex") });
+        const url = `/api/instance/task-drain/status?idleSleepSafety=1&scheduledWake=domain-deadlines-v1&ownerId=${ownerId}`;
+        await request(createControlApp({ type: "none" })).post(url).set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", token).send(raw).expect(200);
+        expect(mockReadIdleSleepSafety).toHaveBeenCalledExactlyOnceWith(mockDb, expect.any(Function), Date.now,
+          ownerId, expect.any(Function), undefined, undefined, true, true,
+          { incomingWake: catalog, deadlineCapability: catalog, prepareLocalWork: expect.any(Function) });
+        expect(Object.isFrozen(mockReadIdleSleepSafety.mock.calls[0][9].incomingWake)).toBe(true);
+        await request(createControlApp({ type: "none" })).post(url).set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", token).send(raw).expect(401);
+      });
+      it("rejects body tampering before installing capabilities or consuming the valid request", async () => {
+        const raw = JSON.stringify({ idleCapabilities: catalog });
+        const token = assertion({ action: "task-drain:read-body", idleCapabilities: undefined, bodySha256: createHash("sha256").update(raw).digest("hex") });
+        const url = `/api/instance/task-drain/status?idleSleepSafety=1&ownerId=${ownerId}`;
+        await request(createControlApp(adminActor)).post(url).set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", token).send(raw + " ").expect(401);
+        expect(mockReadIdleSleepSafety).not.toHaveBeenCalled();
+        await request(createControlApp({ type: "none" })).post(url).set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", token).send(raw).expect(200);
+      });
+      it("rejects unsigned and actor-only body authority and cross-route method replay", async () => {
+        const raw = JSON.stringify({ idleCapabilities: catalog }), url = `/api/instance/task-drain/status?idleSleepSafety=1&ownerId=${ownerId}`;
+        for (const source of ["session", "cloud_tenant", "local_implicit", "cloud_control"]) {
+          await request(createControlApp({ ...adminActor, source, idleCapabilities: catalog })).post(url)
+            .set("content-type", "application/json").send(raw).expect(403);
+        }
+        expect(mockReadIdleSleepSafety).not.toHaveBeenCalled();
+        const token = assertion({ action: "task-drain:read-body", idleCapabilities: undefined, bodySha256: createHash("sha256").update(raw).digest("hex") });
+        await request(createControlApp(adminActor)).get(url).set("x-paperclip-cloud-control", token).expect(400);
+        await request(createControlApp(adminActor)).post("/api/instance/task-drain").set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", token).send(raw).expect(401);
+        await request(createControlApp(adminActor)).delete("/api/instance/task-drain").set("x-paperclip-cloud-control", token).expect(401);
+        expect(mockReadIdleSleepSafety).not.toHaveBeenCalled();
+        await request(createControlApp({ type: "none" })).post(url).set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", token).send(raw).expect(200);
+      });
 
       it("passes only the immutable signed catalog through real middleware and the production route", async () => {
         const token = assertion();

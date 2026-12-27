@@ -15,6 +15,7 @@ import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
 
@@ -71,7 +72,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -170,8 +171,21 @@ describeDatabase("connection assignment synchronization", () => {
     await pluginAgentRuntimeState(db, pluginId, companyId, agentId);
     const before = (await events()).length;
     await db.update(instanceSettings).set({ experimental: { enableChatConnectors: true } });
+    invalidateInstanceSettingsCache();
     expect(await events()).toHaveLength(before + 2);
-    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({ publicMcp: false, chatConnectors: true });
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({
+      publicMcp: true,
+      chatConnectors: true,
+      microsoftTeamsBot: false,
+    });
+    await db.update(instanceSettings).set({ experimental: { enableChatConnectors: true, enableMicrosoftTeamsBot: true } });
+    invalidateInstanceSettingsCache();
+    expect(await events()).toHaveLength(before + 4);
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({
+      publicMcp: true,
+      chatConnectors: true,
+      microsoftTeamsBot: true,
+    });
   });
   it("refreshes acknowledged runtime state after managed feature overlays change across restarts", async () => {
     await pluginAgentRuntimeState(db, pluginId, companyId, agentId);
@@ -179,9 +193,9 @@ describeDatabase("connection assignment synchronization", () => {
     const inbox = pluginLifecycleInbox(db, pluginId);
     for (const event of await events()) await inbox.acknowledge(companyId, String(event.id));
     for (const enabled of [true, false]) {
-      vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: { enablePublicMcp: enabled, enableChatConnectors: enabled }, plugins: { autoInstall: [] } }));
+      vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: { enablePublicMcp: enabled, enableChatConnectors: enabled, enableMicrosoftTeamsBot: enabled }, plugins: { autoInstall: [] } }));
       const before = (await events()).length;
-      const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean }> = [];
+      const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean }> = [];
       const call = vi.fn(async (_plugin, _method, event) => {
         const state = await pluginAgentRuntimeState(db, pluginId, companyId, event.resourceId);
         snapshots.push(state!.connectionAssignments.features);
@@ -191,7 +205,7 @@ describeDatabase("connection assignment synchronization", () => {
       const delivery = registerPluginLifecycleDelivery(coordinator, db, { call, isRunning: () => true, onConfigApplied: () => () => {} } as never, new EventEmitter() as never);
       try {
         await delivery.ready;
-        await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({ publicMcp: enabled, chatConnectors: enabled })), { timeout: 5000 });
+        await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({ publicMcp: true, chatConnectors: enabled, microsoftTeamsBot: enabled })), { timeout: 5000 });
         await vi.waitFor(async () => expect(await inbox.list(companyId, 100, undefined, ["agent_runtime"])).toEqual([]), { timeout: 5000 });
         expect(await events()).toHaveLength(before + 2);
       } finally { await delivery.dispose(); await coordinator.stop(); }
@@ -265,7 +279,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, [agentId, peerId].sort()[0])).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + [agentId, peerId].sort()[0]}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -323,7 +337,7 @@ describeDatabase("connection assignment synchronization", () => {
       const held = new Promise<void>(resolve => { locked = resolve; });
       const resume = new Promise<void>(resolve => { release = resolve; });
       const blocker = db.transaction(async tx => {
-        await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
         locked(); await resume;
       });
       await held;
@@ -372,7 +386,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;

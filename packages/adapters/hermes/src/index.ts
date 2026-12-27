@@ -78,15 +78,15 @@ tools, persistent memory, session persistence, skills, and MCP support.
 
 - Python 3.10+ installed
 - Hermes Agent installed: \`pip install hermes-agent\`
-- At least one LLM API key configured in ~/.hermes/.env
+- A configured inference provider; local Ollama does not require an API key
 
 ## Core Configuration
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | model | string | (Hermes configured default) | Optional explicit model in provider/model format. Leave blank to use Hermes's configured default model. |
-| provider | string | (auto) | API provider: auto, openrouter, nous, openai-codex, zai, kimi-coding, minimax, minimax-cn. Usually not needed — Hermes auto-detects from model name. |
-| timeoutSec | number | 300 | Execution timeout in seconds |
+| provider | string | (auto) | API provider: auto, ollama, openrouter, nous, openai-codex, zai, kimi-coding, minimax, minimax-cn. Use \`ollama\` with \`providers.ollama.base_url\` in the Hermes profile. |
+| timeoutSec | number | 1800 | Execution timeout in seconds |
 | graceSec | number | 10 | Grace period after SIGTERM before SIGKILL |
 
 ## Tool Configuration
@@ -94,6 +94,44 @@ tools, persistent memory, session persistence, skills, and MCP support.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | toolsets | string | (all) | Comma-separated toolsets to enable (e.g. "terminal,file,web") |
+
+## Local Ollama with Llama
+
+Install Ollama on a host reachable from the Paperclip server, pull a Llama
+model with reliable tool-calling support, and configure the Hermes profile used
+by this Paperclip agent:
+
+\`\`\`yaml
+model:
+  default: llama3.3
+  provider: ollama
+
+providers:
+  ollama:
+    base_url: http://127.0.0.1:11434/v1
+\`\`\`
+
+Use the exact model tag returned by \`ollama list\`. Not every Llama model or
+quantization supports reliable tool calls; test terminal, file, and web tools
+before relying on it for autonomous work. Ollama runs locally and does not
+require an API key. If Paperclip runs in Docker or on another host,
+\`127.0.0.1\` refers to that Paperclip host/container, not the browser machine.
+
+Set \`HERMES_HOME\` to a dedicated directory for this agent when configuring
+its environment. Hermes stores its persistent memory and conversation database
+under that home, so separate agent homes prevent memory and session history
+from being mixed between Paperclip agents.
+
+## Memory and Skills
+
+Hermes provides persistent \`MEMORY.md\` / \`USER.md\` memory, searchable past
+sessions, session persistence, and a large native skill collection. Keep
+\`persistSession\` enabled to resume the Paperclip task session across
+heartbeats. The adapter also includes Paperclip-managed skills for memory
+recall, web research, and authorized reverse engineering; select them from
+the agent's Skills configuration. Memory is curated and bounded; use session
+search for older conversation details rather than copying complete transcripts
+into memory.
 
 ## Session & Workspace
 
