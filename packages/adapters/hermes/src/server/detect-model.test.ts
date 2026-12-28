@@ -446,5 +446,8 @@ test("testEnvironment asks for an Ollama endpoint when the provider is selected 
     });
 
     expect(result.checks.some((check) => check.code === "hermes_ollama_endpoint_missing")).toBe(true);
+    expect(result.status).toBe("warn");
+    expect(result.checks.some((check) => check.code === "hermes_ollama_endpoint_missing")).toBe(true);
+    expect(result.checks.some((check) => check.code === "hermes_no_api_keys")).toBe(true);
   });
 });
